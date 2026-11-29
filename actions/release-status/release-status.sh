@@ -12,11 +12,9 @@
 #     A run writes to at most one release whose version is listed, and starts none after RELEASE_STATUS_START_LIMIT seconds;
 #     the others are left for the next run, and one that is only handed over, warned about or stopped does not count.
 #     For a draft whose version is listed, in this order, stopping at the first step that fails:
-#       1. compare  checks that the draft's target is a full SHA whose DESCRIPTION carries the package and version,
-#                   then compares CRAN's tarball of the version, from CRAN_URL/src/contrib/ or its Archive/<package>/,
-#                   with the draft's asset `<package>_<version>.tar.gz`: the same files, types, executable bits and contents,
-#                   but for the `MD5` file and the fields CRAN adds to DESCRIPTION, `Repository` and `Date/Publication`;
-#                   a difference, a missing asset, or several drafts of the version fail, and nothing is tagged.
+#       1. check    checks that the draft's target is a full SHA whose DESCRIPTION carries the package and version;
+#                   a target that does not, or several drafts of the version, fail, and nothing is tagged.
+#                   Whether CRAN publishes the submitted tarball is the release session's check at acceptance, not this one.
 #       2. tag      writes the annotated tag `v<version>` on the draft's target, with `<package> <version>`,
 #                   a blank line and the version's NEWS.md section at that commit as its message;
 #                   a tag that exists on the target is kept, and one on another commit fails.
@@ -32,29 +30,24 @@
 #                   A write it cannot make, such as a merge that conflicts, as a hotfix's does, or a protected branch,
 #                   is handed over: the comment says what is left, with the commands, and the run stays green.
 #                   Without a checklist pull request, the run warns and leaves step 4 to the maintainer.
-#     A published release with an open checklist pull request whose version P3M lists takes step 1 against its asset,
+#     A published release with an open checklist pull request whose version P3M lists takes step 1,
 #     then step 4, once its tag is found on its target; one that P3M does not list yet warns, and nothing is written.
 #     Each accepted version gets one comment on its checklist pull request, `<!-- release-status: <package> <version> -->`,
 #     created or updated in place, which says what was done and what is left; a version not listed yet gets none.
 #     Every step takes what an earlier run did as done: a tag on the target, a published release,
 #     a release branch that holds the default branch, and a branch that carries the bump.
-#   release-status.sh compare <CRAN tarball> <draft tarball>
-#     The comparison of step 1 alone, on two local files: exit 0 when they match, 1 with the differences, 2 on an error.
 #
 # --dry-run (or DRY_RUN `true`) reads and checks everything, writes nothing, and reports what a real run would write.
 #
 # Environment:
 #   GH_REPO, GH_TOKEN    the repository, owner/name, and a token with `contents: write` and `pull-requests: write`
 #   GH                   the gh command, default `gh`; release-status-test.sh stubs it
-#   P3M_REPO_URL         default https://packagemanager.posit.co/cran/latest
-#   CRAN_URL             default https://cran.r-project.org; release-status-test.sh points both at a local server
+#   P3M_REPO_URL         default https://packagemanager.posit.co/cran/latest; release-status-test.sh points it at a local server
 #   RELEASE_STATUS_START_LIMIT  the seconds after which no release is started, default 600
 #   GITHUB_OUTPUT        receives `published`, one `<package> <version>` per line for each release this run published
 #   GITHUB_STEP_SUMMARY, GITHUB_ACTIONS, GITHUB_SERVER_URL, GITHUB_RUN_ID
 #
-# Downloads are bounded, so that a run fits the workflow's job timeout:
-# the P3M index takes at most 3 attempts of 2 minutes, CRAN's tarball at most 2 attempts of 2 minutes at each of its 2 URLs,
-# and the draft's asset at most 5 minutes.
+# The download of the P3M index is bounded to at most 3 attempts of 2 minutes, so that a run fits the workflow's job timeout.
 #
 # Exit status: 0 when nothing failed, 1 when a version could not be checked, tagged, published or looked up, 2 on a usage error.
 
@@ -72,74 +65,6 @@ usage() {
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# --- comparing the tarballs -------------------------------------------------
-
-# Unpacks <tarball> into <dir>, drops the MD5 file and the fields CRAN adds to DESCRIPTION.
-normalized() { # <tarball> <dir>
-  mkdir -p "$2"
-  tar -xzf "$1" -C "$2" 2>"$2.err" || return 1
-  local d
-  for d in "$2"/*/; do
-    [ -d "$d" ] || continue
-    rm -f "$d/MD5"
-    { [ -f "$d/DESCRIPTION" ] && [ ! -L "$d/DESCRIPTION" ]; } || continue
-    awk '
-      /^[^ \t]/ { skip = ($0 ~ /^(Repository|Date\/Publication):/) }
-      !skip { print }' "$d/DESCRIPTION" >"$d/DESCRIPTION.tmp"
-    mv "$d/DESCRIPTION.tmp" "$d/DESCRIPTION"
-  done
-}
-
-# Every path below <dir> with its type, and `x` for a regular file its owner may execute.
-listing() { # <dir>
-  (cd "$1" && find . -mindepth 1 \( -type f -perm -u+x -printf '%P\t%y x\n' \) -o -printf '%P\t%y\n') | LC_ALL=C sort
-}
-
-# Exit 0 when the tarballs hold the same files, of the same types and executable bits, with the same contents,
-# but for what CRAN writes; 1 when they differ, and 2 when they cannot be compared. The differences go to <diff file>.
-compare_tarballs() { # <CRAN tarball> <draft tarball> <diff file>
-  local dir rc=0
-  dir=$(mktemp -d "$work/compare.XXXXXX")
-  if ! normalized "$1" "$dir/cran"; then
-    cat "$dir/cran.err" >"$3"
-    return 2
-  fi
-  if ! normalized "$2" "$dir/draft"; then
-    cat "$dir/draft.err" >"$3"
-    return 2
-  fi
-  listing "$dir/cran" >"$dir/cran.list"
-  listing "$dir/draft" >"$dir/draft.list"
-  diff "$dir/cran.list" "$dir/draft.list" >"$dir/list.diff" || rc=$?
-  [ "$rc" -le 1 ] || return 2
-  rc=0
-  diff -r --no-dereference "$dir/cran" "$dir/draft" >"$dir/content.diff" 2>&1 || rc=$?
-  [ "$rc" -le 1 ] || {
-    sed "s#$dir/##g" "$dir/content.diff" | head -n 60 >"$3"
-    return 2
-  }
-  {
-    if [ -s "$dir/list.diff" ]; then
-      echo "Paths, types and executable bits (< CRAN, > draft):"
-      cat "$dir/list.diff"
-    fi
-    sed "s#$dir/##g" "$dir/content.diff"
-  } | head -n 60 >"$3"
-  [ ! -s "$3" ] || return 1
-}
-
-if [ "${1:-}" = compare ]; then
-  [ $# -eq 3 ] || usage
-  rc=0
-  compare_tarballs "$2" "$3" "$work/diff" || rc=$?
-  if [ "$rc" -eq 0 ]; then
-    say "The tarballs match, but for the MD5 file and the fields CRAN adds to DESCRIPTION."
-  else
-    cat "$work/diff"
-  fi
-  exit "$rc"
-fi
-
 dry_run=${DRY_RUN:-false}
 case "${1:-}" in
   '') ;;
@@ -154,8 +79,6 @@ export GH_REPO=$repo
 gh=${GH:-gh}
 p3m=${P3M_REPO_URL:-https://packagemanager.posit.co/cran/latest}
 p3m=${p3m%/}
-cran=${CRAN_URL:-https://cran.r-project.org}
-cran=${cran%/}
 index_url=$p3m/src/contrib/PACKAGES.gz
 bot='github-actions[bot]'
 run_url="${GITHUB_SERVER_URL:-https://github.com}/$repo/actions/runs/${GITHUB_RUN_ID:-0}"
@@ -172,15 +95,13 @@ fi
 # --- the releases -----------------------------------------------------------
 
 group "Releases: the drafts the CRAN submission wrote in $repo, and the published ones not finished"
-# One line per release with the marker: state, tag, package, version, target, URL, ID,
-# and the ID and digest of its tarball asset.
-# shellcheck disable=SC2016  # a jq program, with jq's own $r, $m and $a
+# One line per release with the marker: state, tag, package, version, target, URL and ID.
+# shellcheck disable=SC2016  # a jq program, with jq's own $r and $m
 if ! "$gh" api --paginate "repos/$repo/releases?per_page=100" --jq '
   .[] | . as $r
   | ($r.body // "") | capture("<!-- cran-submission: (?<pkg>[^ ]+) (?<ver>[^ ]+) -->") | . as $m
-  | ([$r.assets[]? | select(.name == "\($m.pkg)_\($m.ver).tar.gz")] | first) as $a
   | [(if $r.draft then "draft" else "published" end), $r.tag_name, $m.pkg, $m.ver, ($r.target_commitish // ""),
-     $r.html_url, $r.id, ($a.id // ""), ($a.digest // "")] | @tsv' \
+     $r.html_url, $r.id] | @tsv' \
   >"$work/releases" 2>"$work/gh.err"; then
   fail "Releases" "The releases cannot be listed" "Listing the releases of $repo failed: $(head -n 1 "$work/gh.err")" "$work/gh.err" -- \
     "Check that the calling job grants \`contents: write\`: without it, the token does not see draft releases." \
@@ -195,14 +116,14 @@ if ! "$gh" api --paginate "repos/$repo/pulls?state=open&per_page=100" \
     "Check that the calling job grants \`pull-requests: write\`, then dispatch the workflow again."
 fi
 : >"$work/matching"
-while IFS=$'\t' read -r state tag pkg version target url id aid digest; do
+while IFS=$'\t' read -r state tag pkg version target url id; do
   [ -n "$state" ] || continue
   if ! valid_package "$pkg" || ! valid_version "$version" || [ "$tag" != "v$version" ]; then
     [ "$state" = published ] || say "  skipped: $url, tag $tag, marker $pkg $version"
     continue
   fi
   [ "$state" = draft ] || grep -qxF "$pkg $version" "$work/open" || continue
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$state" "$tag" "$pkg" "$version" "$target" "$url" "$id" "$aid" "$digest" >>"$work/matching"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$state" "$tag" "$pkg" "$version" "$target" "$url" "$id" >>"$work/matching"
   val "$state" "$pkg $version, target $target, $url"
 done <"$work/releases"
 endgroup
@@ -285,7 +206,7 @@ accepted() { # <package> <version>
   if version_eq "$served" "$2"; then
     did "P3M lists $1 $2, so CRAN has accepted it."
   else
-    did "P3M lists $1 $served, later than $2, so CRAN published $2 before, if it accepted it: its tarball must be in CRAN's archive."
+    did "P3M lists $1 $served, later than $2, so CRAN published $2 before, if it accepted it."
   fi
 }
 
@@ -607,21 +528,15 @@ gh pr merge $pr --merge"
   report "$pr" "✅"
 }
 
-# Step 1 for a draft, and again for a published release before its finish: the target is a full SHA
-# whose DESCRIPTION carries the version, and CRAN's tarball matches the release's asset, but for what CRAN writes.
-# <kind> is `draft` or `release`. Stops the version with a failure, reported on <pr>, and exit 1 otherwise; sets `sha`.
-check_release() { # <kind> <package> <version> <target> <url> <asset id> <digest> <pr>
-  local kind=$1 pkg=$2 version=$3 target=$4 url=$5 aid=$6 digest=$7 pr=$8 nothing refused abandoned rc
-  local base="${pkg}_${version}.tar.gz" dir=$work/$pkg-$version
-  mkdir -p "$dir/cran" "$dir/draft"
+# Step 1 for a draft, and again for a published release before its finish:
+# the target is a full SHA whose DESCRIPTION carries the version.
+# <kind> is `draft` or `release`. Stops the version with a failure, reported on <pr>, and exit 1 otherwise.
+check_release() { # <kind> <package> <version> <target> <url> <pr>
+  local kind=$1 pkg=$2 version=$3 target=$4 url=$5 pr=$6 nothing
+  local dir=$work/$pkg-$version
+  mkdir -p "$dir"
   nothing="nothing was tagged or published"
-  refused="so the tag was refused"
-  abandoned="Where P3M lists a later version and CRAN's archive has no $base, CRAN never published $version: delete its draft, as for an abandoned version."
-  if [ "$kind" != draft ]; then
-    nothing="nothing was merged or bumped"
-    refused="so the release is not finished"
-    abandoned="Where P3M lists a later version and CRAN's archive has no $base, CRAN never published $version, though its release is published: a maintainer turns the release back into a draft, or deletes it, and closes its checklist pull request."
-  fi
+  [ "$kind" = draft ] || nothing="nothing was merged or bumped"
   if ! valid_sha "$target"; then
     STOP_DID="the $kind's target \`$target\` is no full commit SHA, so the submitted commit is unknown; $nothing." \
       STOP_LEFT="set the $kind's target to the full SHA of the commit the accepted submission uploaded, recorded in its attempt comment; the next run finishes the release." \
@@ -643,63 +558,13 @@ check_release() { # <kind> <package> <version> <target> <url> <asset id> <digest
       "Set the $kind's target to the commit of the accepted submission, recorded in its attempt comment, then dispatch the workflow."
     return 1
   fi
-  if [ -z "$aid" ]; then
-    STOP_DID="the $kind carries no \`$base\`; $nothing." \
-      STOP_LEFT="attach the submitted tarball to the $kind; the next run compares it and finishes the release." \
-      stop "$pr" "The $kind has no tarball" \
-      "The $kind $url carries no asset \`$base\`, so what CRAN accepted cannot be checked; $nothing." -- \
-      "Attach the tarball the accepted submission uploaded, recorded in its attempt comment, to the $kind, then dispatch the workflow."
-    return 1
-  fi
-  if ! curl --fail --silent --show-error --location --retry 1 --connect-timeout 30 --max-time 120 \
-    --output "$dir/cran/$base" "$cran/src/contrib/$base" 2>"$work/curl.err" &&
-    ! curl --fail --silent --show-error --location --retry 1 --connect-timeout 30 --max-time 120 \
-      --output "$dir/cran/$base" "$cran/src/contrib/Archive/$pkg/$base" 2>>"$work/curl.err"; then
-    failure "$title" "CRAN's tarball cannot be read" \
-      "Neither $cran/src/contrib/$base nor its archive copy could be downloaded: $(tail -n 1 "$work/curl.err"); $nothing." "$work/curl.err" -- \
-      "CRAN's mirrors may lag behind P3M by a few hours: the next scheduled run tries again, or dispatch the workflow later." \
-      "$abandoned"
-    return 1
-  fi
-  if ! timeout 300 "$gh" api "repos/$repo/releases/assets/$aid" -H 'Accept: application/octet-stream' >"$dir/draft/$base" 2>"$work/gh.err"; then
-    failure "$title" "The $kind's tarball cannot be read" \
-      "Downloading \`$base\` from $url failed: $(first_err); $nothing." "$work/gh.err" -- \
-      "Check that the calling job grants \`contents: write\`, then dispatch the workflow again."
-    return 1
-  fi
-  sha=$(sha256_of "$dir/draft/$base")
-  if [ -n "$digest" ] && [ "$digest" != "sha256:$sha" ]; then
-    failure "$title" "The $kind's tarball is not the one GitHub recorded" \
-      "GitHub records the digest \`$digest\` for \`$base\`, and the download's is \`sha256:$sha\`; $nothing." -- \
-      "Dispatch the workflow again; if it persists, compare the asset with the attempt comment's SHA-256."
-    return 1
-  fi
-  val "draft tarball" "$base, sha256 $sha"
-  val "CRAN tarball" "$base, sha256 $(sha256_of "$dir/cran/$base")"
-  rc=0
-  compare_tarballs "$dir/cran/$base" "$dir/draft/$base" "$dir/diff" || rc=$?
-  if [ "$rc" -eq 2 ]; then
-    failure "$title" "The tarballs cannot be compared" "Unpacking or comparing the two \`$base\` failed; $nothing." "$dir/diff" -- \
-      "Read the details; dispatch the workflow again once CRAN's and the $kind's tarballs can be read."
-    return 1
-  fi
-  if [ "$rc" -ne 0 ]; then
-    STOP_DID="CRAN's \`$base\` differs from the $kind's asset (sha256 \`$sha\`) beyond what CRAN writes, $refused; $nothing. The run's summary shows the differences." \
-      STOP_LEFT="find the upload CRAN accepted, tag its commit, and make the $kind match it; the next run then finishes the release." \
-      stop "$pr" "CRAN's tarball differs from the $kind's" \
-      "CRAN publishes a $base that differs from the $kind's asset beyond the MD5 file and the fields CRAN adds to DESCRIPTION, so CRAN accepted another upload than the one the $kind records, $refused; $nothing." \
-      "$dir/diff" -- \
-      "Find the upload CRAN accepted: a confirmation link from an earlier attempt may have been followed. The attempt comments on the checklist pull request record each attempt's commit and SHA-256." \
-      "Tag the commit of the upload CRAN accepted by hand, attach that tarball to the $kind and set its target to that commit, then dispatch the workflow."
-    return 1
-  fi
-  did "CRAN's \`$base\` matches the $kind's asset (sha256 \`$sha\`), but for what CRAN writes."
+  did "The $kind's target $(commit_link "$target") carries $title."
 }
 
 # --- a published release whose checklist pull request is open ---------------
 
-resume() { # <tag> <package> <version> <target> <url> <asset id> <digest>
-  local tag=$1 pkg=$2 version=$3 target=$4 url=$5 aid=$6 digest=$7 pr tagged
+resume() { # <tag> <package> <version> <target> <url>
+  local tag=$1 pkg=$2 version=$3 target=$4 url=$5 pr tagged
   group "Release: $title, published"
   val "release" "$url"
   local rc=0
@@ -722,7 +587,7 @@ resume() { # <tag> <package> <version> <target> <url> <asset id> <digest>
     return 0
   }
   did "[$title]($url) is published already, and its checklist pull request is still open, so this run finishes it."
-  check_release release "$pkg" "$version" "$target" "$url" "$aid" "$digest" "$pr" || return 1
+  check_release release "$pkg" "$version" "$target" "$url" "$pr" || return 1
   if ! tagged=$(tag_commit "$tag" 2>"$work/gh.err"); then
     failure "$title" "The tag cannot be read" "Reading the tag $tag failed: $(first_err)." "$work/gh.err" -- \
       "Dispatch the workflow again; nothing was written."
@@ -742,8 +607,8 @@ resume() { # <tag> <package> <version> <target> <url> <asset id> <digest>
 
 # --- a draft ----------------------------------------------------------------
 
-process() { # <tag> <package> <version> <target> <url> <id> <asset id> <digest>
-  local tag=$1 pkg=$2 version=$3 target=$4 url=$5 id=$6 aid=$7 digest=$8
+process() { # <tag> <package> <version> <target> <url> <id>
+  local tag=$1 pkg=$2 version=$3 target=$4 url=$5 id=$6
   local pr tagged tagsha msg latest dir
   dir=$work/$pkg-$version
   mkdir -p "$dir"
@@ -761,17 +626,17 @@ process() { # <tag> <package> <version> <target> <url> <id> <asset id> <digest>
   fi
   val "checklist pull request" "${pr:-(none)}"
 
-  # 1. compare
+  # 1. check
   if grep -qxF "$tag" "$work/duplicates"; then
     STOP_DID="several drafts carry the tag name \`$tag\`; nothing was tagged or published." \
       STOP_LEFT="keep the draft CRAN accepted and delete the others; the next run finishes the release." \
       stop "$pr" "Several drafts of $title" \
       "More than one draft release with the submission marker carries the tag name $tag; nothing was tagged or published." -- \
-      "Keep the draft of the submission CRAN accepted, the one whose asset and target the attempt comments on the checklist pull request record, and delete the others." \
+      "Keep the draft of the submission CRAN accepted, the one whose target the attempt comments on the checklist pull request record, and delete the others." \
       "The next scheduled run then finishes the release, or dispatch the workflow."
     return 1
   fi
-  check_release draft "$pkg" "$version" "$target" "$url" "$aid" "$digest" "$pr" || return 1
+  check_release draft "$pkg" "$version" "$target" "$url" "$pr" || return 1
 
   # 2. tag; from here on the run writes to this release.
   spend
@@ -854,16 +719,16 @@ git push origin $tag"
 
 failed=0
 : >"$work/published"
-while IFS=$'\t' read -r state tag pkg version target url id aid digest <&3; do
+while IFS=$'\t' read -r state tag pkg version target url id <&3; do
   title="$pkg $version"
   done_lines=()
   left=''
   commands=''
   : >"$work/gh.err"
   if [ "$state" = draft ]; then
-    process "$tag" "$pkg" "$version" "$target" "$url" "$id" "$aid" "$digest" || failed=1
+    process "$tag" "$pkg" "$version" "$target" "$url" "$id" || failed=1
   else
-    resume "$tag" "$pkg" "$version" "$target" "$url" "$aid" "$digest" || failed=1
+    resume "$tag" "$pkg" "$version" "$target" "$url" || failed=1
   fi
 done 3<"$work/matching"
 
