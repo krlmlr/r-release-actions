@@ -407,16 +407,13 @@ What a run does:
   A run finishes at most one accepted release, and leaves any other for the next run, so that it fits the job's timeout;
   a release that is only handed over, warned about or stopped does not count, and no release is started after 10 minutes.
 - For a draft whose version the index lists, it takes these steps in order, and stops at the first that fails:
-  - **compare**: it checks that the draft's target is a full commit SHA, as the submission writes it,
+  - **check**: it checks that the draft's target is a full commit SHA, as the submission writes it,
     and that `DESCRIPTION` there carries the package and the version.
-    It downloads CRAN's tarball of the version, from `src/contrib/` or `src/contrib/Archive/<package>/`,
-    and the draft's asset `<package>_X.Y.Z.tar.gz`, checked against the digest GitHub records.
-    The two must hold the same paths, of the same types and executable bits, with the same contents,
-    but for CRAN's `MD5` file and the fields CRAN adds to `DESCRIPTION`, `Repository` and `Date/Publication`;
-    symbolic links are compared as links.
-    A difference refuses the tag and fails the run, because CRAN then accepted another upload than the draft records,
-    as when a stale confirmation link from an earlier attempt was followed.
-    A draft without that asset, or several drafts of the version, fail as well.
+    Where the index lists a later version, it also checks with a `HEAD` request that CRAN published this one:
+    `<package>_X.Y.Z.tar.gz` is in CRAN's `src/contrib/` or `src/contrib/Archive/<package>/`.
+    A target that does not, a version CRAN never published, or several drafts of the version fail the run, and nothing is tagged;
+    for a version CRAN never published, the comment says to delete its draft, as for an abandoned version.
+    The action does not compare the tarballs: the maintainer compares CRAN's tarball with the draft's asset at acceptance.
   - **tag**: it writes the annotated tag `vX.Y.Z` on the draft's target,
     with `<package> X.Y.Z`, a blank line and the version's `NEWS.md` section at that commit as its message.
     A tag that exists on the target already is kept; one on another commit fails the run, since a tag is never moved.
@@ -437,8 +434,7 @@ What a run does:
       On the fast path the empty checklist pull request then stays open until the bump lands.
 - For a published release whose checklist pull request is open, it requires the index to list the version or a later one,
   and warns and writes nothing otherwise, as for a release published by hand too early.
-  It then takes the **compare** step again against the release's asset, which catches a resubmission that moved the branch on,
-  checks that the tag is on the release's target, and takes the **finish** step.
+  It then takes the **check** step again, checks that the tag is on the release's target, and takes the **finish** step.
 - For each accepted version it keeps one comment on the checklist pull request, marked `<!-- release-status: <package> X.Y.Z -->`:
   what it checked and wrote, and what is left, with the commands that do it.
   Without a checklist pull request it tags and publishes, warns, and leaves the rest to the maintainer.
@@ -452,7 +448,7 @@ The bump checks that the branch it writes to carries the released version, or it
 A dry run holds the same token, because only a token that can write sees draft releases, and writes nothing:
 its summary shows what a real run would tag, publish, commit, merge and close, and the comment it would write.
 The run checks out nothing and runs none of the package's code.
-Its downloads are bounded so that one accepted release fits well within the job's 30 minutes,
+Its requests to P3M and CRAN are bounded so that one accepted release fits well within the job's 30 minutes,
 and one run per repository runs at a time, never cancelled.
 The calling job grants `contents: write` to tag, publish and commit, and `pull-requests: write` to merge, close and comment.
 

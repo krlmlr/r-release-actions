@@ -1,7 +1,7 @@
 name: "Release status"
 description: >
   Finishes the CRAN releases that Posit's package manager lists:
-  compares CRAN's tarball with the draft release's, writes the `vX.Y.Z` tag, publishes the draft,
+  checks the draft release's target, writes the `vX.Y.Z` tag, publishes the draft,
   and merges the release pull request after the development bump, or, on the fast path,
   commits the bump to the default branch and closes the empty checklist pull request,
   handing over in a comment what it cannot write;

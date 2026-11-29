@@ -4,22 +4,21 @@
 # nothing reaches GitHub, P3M or CRAN.
 #
 #   1. Without a draft, or with a version P3M does not list yet, the run is green and writes nothing.
-#   2. On the default path, a real run compares the tarballs, writes the annotated tag with the NEWS.md section,
+#   2. On the default path, a real run checks the target, writes the annotated tag with the NEWS.md section,
 #      publishes the draft, merges the default branch into the release branch, commits the development bump,
 #      merges the release pull request at that commit, and comments, in that order.
 #   3. A dry run writes nothing and says what it would write.
-#   4. A CRAN tarball that differs beyond what CRAN writes refuses the tag, and fails.
-#   5. On the fast path, the bump goes to the default branch and the empty checklist pull request is closed;
+#   4. On the fast path, the bump goes to the default branch and the empty checklist pull request is closed;
 #      where the branch refuses the push, the bump is handed over and the pull request stays open.
-#   6. A merge of the default branch that conflicts is handed over after the tag and the release, and the run stays green.
-#   7. A tag on the target is kept, a tag elsewhere fails, and a draft without its tarball fails.
-#   8. A target that is no SHA or carries another version fails; a later version on P3M still finishes an older draft;
+#   5. A merge of the default branch that conflicts is handed over after the tag and the release, and the run stays green.
+#   6. A tag on the target is kept, and a tag elsewhere fails.
+#   7. A target that is no SHA or carries another version fails; a later version on P3M still finishes an older draft
+#      whose tarball CRAN holds, and stops one CRAN never published or cannot be asked about;
 #      a release branch that does not reach the target, one from a fork, or one carrying another version is handed over;
 #      the default branch or the open pull requests that cannot be read fail before any write.
-#   9. A published release whose checklist pull request is open is finished by the next run, after a kill
+#   8. A published release whose checklist pull request is open is finished by the next run, after a kill
 #      between publishing and commenting or after a partial finish, and one whose pull request is closed is left alone.
-#  10. A four-component release such as 1.4.2.1 is tagged `v1.4.2.1` and bumped to 1.4.2.1.9000.
-#  11. `compare` ignores the MD5 file and the fields CRAN adds to DESCRIPTION, and counts executable bits.
+#   9. A four-component release such as 1.4.2.1 is tagged `v1.4.2.1` and bumped to 1.4.2.1.9000.
 #
 # Usage:
 #   actions/release-status/release-status-test.sh
@@ -38,26 +37,11 @@ HEAD=1111111111111111111111111111111111111111
 MAIN=2222222222222222222222222222222222222222
 SUMMARY=$SCRATCH/summary.md
 
-# --- the tarballs: the draft's, and CRAN's with what CRAN writes --------------
+# --- the fake P3M and CRAN ----------------------------------------------------
 
 SRV=$SCRATCH/srv
-mkdir -p "$SRV/p3m/src/contrib" "$SRV/cran/src/contrib" "$SCRATCH/pkg/fakepkg/R" "$SCRATCH/dl"
-printf 'Package: fakepkg\nVersion: 1.0.1\nDescription: A fake package\n    for tests.\nPackaged: 2026-11-02 10:00:00 UTC; maint\n' \
-  >"$SCRATCH/pkg/fakepkg/DESCRIPTION"
-echo 'f <- function() 1' >"$SCRATCH/pkg/fakepkg/R/f.R"
-DRAFT=$SCRATCH/dl/fakepkg_1.0.1.tar.gz
-tar -czf "$DRAFT" -C "$SCRATCH/pkg" fakepkg
-DSHA=$(sha256sum "$DRAFT" | cut -d' ' -f1)
-cran_tarball() { # <R code>
-  rm -rf "$SCRATCH/cranpkg"
-  cp -r "$SCRATCH/pkg" "$SCRATCH/cranpkg"
-  printf 'Repository: CRAN\nDate/Publication: 2026-11-05 12:00:00\n  UTC\n' >>"$SCRATCH/cranpkg/fakepkg/DESCRIPTION"
-  echo "abc *R/f.R" >"$SCRATCH/cranpkg/fakepkg/MD5"
-  echo "$1" >"$SCRATCH/cranpkg/fakepkg/R/f.R"
-  touch -d '2026-11-05 12:00' "$SCRATCH/cranpkg/fakepkg/R/f.R"
-  tar -czf "$SRV/cran/src/contrib/fakepkg_1.0.1.tar.gz" -C "$SCRATCH/cranpkg" fakepkg
-}
-cran_tarball 'f <- function() 1'
+ARCHIVED=$SRV/cran/src/contrib/Archive/fakepkg/fakepkg_1.0.1.tar.gz
+mkdir -p "$SRV/p3m/src/contrib" "${ARCHIVED%/*}"
 p3m_lists() { # <version>
   printf 'Package: other\nVersion: 1.0\n\nPackage: fakepkg\nVersion: %s\n' "$1" | gzip >"$SRV/p3m/src/contrib/PACKAGES.gz"
 }
@@ -90,9 +74,9 @@ run() {
   printf '%s\nexit %s\n' "$out" "$rc"
 }
 b64() { printf '%s' "$1" | base64 -w0; }
-draft() { # <id> <tag> <asset> <digest>
-  printf '{"id": %s, "tag_name": "%s", "draft": true, "target_commitish": "%s", "html_url": "https://github.example/owner/fakepkg/releases/%s", "body": "- Fix.\\n\\n<!-- cran-submission: fakepkg %s -->", "assets": [%s]}' \
-    "$1" "$2" "$SHA" "$1" "${2#v}" "$([ -z "$3" ] || printf '{"id": 70, "name": "%s", "digest": "%s"}' "$3" "$4")"
+draft() { # <id> <tag>
+  printf '{"id": %s, "tag_name": "%s", "draft": true, "target_commitish": "%s", "html_url": "https://github.example/owner/fakepkg/releases/%s", "body": "- Fix.\\n\\n<!-- cran-submission: fakepkg %s -->"}' \
+    "$1" "$2" "$SHA" "$1" "${2#v}"
 }
 # The order of the writes, one method and path per line.
 order() { grep -E '^(POST|PATCH|PUT|DELETE) ' "$SCRATCH/writes" | cut -d' ' -f1-2 | paste -s -d '|' -; }
@@ -108,8 +92,7 @@ has "it succeeds" "$out" "exit 0"
 has "it says there is nothing to do" "$(cat "$SUMMARY")" "No draft release of a CRAN submission"
 is "it writes nothing" "$(cat "$SCRATCH/writes")" ""
 
-answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1 fakepkg_1.0.1.tar.gz "sha256:$DSHA"), $(draft 8 v9 fakepkg_9.tar.gz '')]"
-answer_raw "$R/releases/assets/70" "$DRAFT"
+answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1), $(draft 8 v9)]"
 
 section "a version P3M does not list yet"
 out=$(run)
@@ -148,6 +131,7 @@ answer "$R/issues/12/comments?per_page=100" '[]'
 section "the default path"
 out=$(run)
 has "it succeeds" "$out" "exit 0"
+hasnt "it asks CRAN nothing when P3M lists the version" "$(cat "$SCRATCH/server.log")" "/cran/"
 is "it tags, publishes, merges, bumps, merges the pull request and comments, in that order" "$(order)" \
   "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/merges|POST $R/git/blobs|POST $R/git/blobs|POST $R/git/trees|POST $R/git/commits|PATCH $R/git/refs/heads/release-1.0.1|PUT $R/pulls/12/merge|POST $R/issues/12/comments"
 w=$(cat "$SCRATCH/writes")
@@ -194,16 +178,6 @@ answer "$R/issues/12/comments?per_page=100" '[{"id": 55, "user": {"login": "gith
 out=$(run)
 has "it updates the comment in place" "$(order)" "PATCH $R/issues/comments/55"
 answer "$R/issues/12/comments?per_page=100" '[]'
-
-section "CRAN's tarball differs"
-cran_tarball 'f <- function() 2'
-out=$(run)
-has "it fails" "$out" "exit 1"
-has "refusing the tag" "$out" "::error title=CRAN's tarball differs from the draft's::"
-has "the summary shows the difference" "$(cat "$SUMMARY")" "f <- function() 2"
-is "it writes only the comment" "$(order)" "POST $R/issues/12/comments"
-has "which says the tag was refused" "$(cat "$SCRATCH/writes")" "so the tag was refused"
-cran_tarball 'f <- function() 1'
 
 section "a conflicting merge of the default branch"
 answer_fail "POST $R/merges" "gh: Merge conflict (HTTP 409)"
@@ -258,27 +232,21 @@ has "and publishes nothing" "$(order)" "POST $R/issues/12/comments"
 hasnt "nothing is published" "$(order)" "releases/7"
 answer "$R/git/matching-refs/tags/v1.0.1" '[]'
 
-section "a draft without its tarball"
-answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1 '' '')]"
-out=$(run)
-has "it fails" "$out" "::error title=The draft has no tarball::"
-hasnt "and tags nothing" "$(order)" "git/tags"
-
 section "several drafts of the version"
-answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1 fakepkg_1.0.1.tar.gz "sha256:$DSHA"), $(draft 9 v1.0.1 fakepkg_1.0.1.tar.gz "sha256:$DSHA")]"
+answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1), $(draft 9 v1.0.1)]"
 out=$(run)
 has "they fail" "$out" "::error title=Several drafts of fakepkg 1.0.1::"
 hasnt "and nothing is tagged" "$(order)" "git/tags"
 
-answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1 fakepkg_1.0.1.tar.gz "sha256:$DSHA")]"
+answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1)]"
 DESC_REL=$(b64 $'Package: fakepkg\nVersion: 1.0.1\nDate: 2026-11-02\n')
 
 section "a draft whose target is no SHA"
-answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1 fakepkg_1.0.1.tar.gz "sha256:$DSHA" | sed "s/$SHA/main/")]"
+answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1 | sed "s/$SHA/main/")]"
 out=$(run)
 has "it fails" "$out" "::error title=The draft's target is no commit::"
 is "it writes only the comment" "$(order)" "POST $R/issues/12/comments"
-answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1 fakepkg_1.0.1.tar.gz "sha256:$DSHA")]"
+answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1)]"
 
 section "a draft whose target carries another version"
 answer "$R/contents/DESCRIPTION?ref=$SHA" "{\"content\": \"$(b64 $'Package: fakepkg\nVersion: 1.0.0\n')\"}"
@@ -289,8 +257,17 @@ answer "$R/contents/DESCRIPTION?ref=$SHA" "{\"content\": \"$DESC_REL\"}"
 
 section "P3M lists a later version"
 p3m_lists 1.0.2
+out=$(run)
+has "a draft CRAN never published fails" "$out" "::error title=CRAN never published fakepkg 1.0.1::"
+is "and writes only the comment" "$(order)" "POST $R/issues/12/comments"
+has "which says to delete the draft" "$(cat "$SCRATCH/writes")" "delete its draft, as for an abandoned version"
+out=$(CRAN_URL=http://127.0.0.1:1 run)
+has "a CRAN that cannot be asked fails" "$out" "::error title=CRAN cannot be read::"
+hasnt "and tags nothing" "$(order)" "git/tags"
+echo tarball >"$ARCHIVED"
 out=$(run --dry-run)
 has "an older draft still finishes" "$out" "exit 0"
+has "once CRAN's archive holds its tarball" "$(cat "$SUMMARY")" "CRAN holds \`fakepkg_1.0.1.tar.gz\`, so it published 1.0.1."
 has "saying so" "$(cat "$SUMMARY")" "P3M lists fakepkg 1.0.2, later than 1.0.1"
 has "and it would publish it, not as the latest" "$(cat "$SUMMARY")" "Would publish the draft, not as the latest release, since P3M lists fakepkg 1.0.2."
 out=$(run)
@@ -307,12 +284,13 @@ p3m_lists 1.0.0.9
 out=$(run --dry-run)
 has "a longer but earlier version is not" "$(cat "$SUMMARY")" "fakepkg 1.0.1 is not on P3M yet"
 p3m_lists 1.0.10
-answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1 fakepkg_1.0.1.tar.gz "sha256:$DSHA"), $(draft 8 v1.0.9 fakepkg_1.0.9.tar.gz '')]"
+answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1), $(draft 8 v1.0.9)]"
 out=$(run --dry-run)
 has "components compare as numbers" "$(cat "$SUMMARY")" "P3M lists fakepkg 1.0.10, later than 1.0.1"
 has "and one accepted release is finished per run" "$(cat "$SUMMARY")" "fakepkg 1.0.9 is on P3M, and is left for the next run"
-answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1 fakepkg_1.0.1.tar.gz "sha256:$DSHA")]"
+answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1)]"
 p3m_lists 1.0.1
+rm "$ARCHIVED"
 
 section "a release branch that does not reach the released commit"
 answer "$R/compare/$SHA...release-1.0.1" '{"status": "diverged"}'
@@ -354,8 +332,8 @@ is "it writes nothing" "$(cat "$SCRATCH/writes")" ""
 answer_fail "$R/pulls?state=open&per_page=100" ""
 
 published() { # <id> <tag>
-  printf '{"id": %s, "tag_name": "%s", "draft": false, "target_commitish": "%s", "html_url": "https://github.example/owner/fakepkg/releases/%s", "body": "- Fix.\\n\\n<!-- cran-submission: fakepkg %s -->", "assets": []}' \
-    "$1" "$2" "$SHA" "$1" "${2#v}" | sed "s/\"assets\": \[\]/\"assets\": [{\"id\": 70, \"name\": \"fakepkg_1.0.1.tar.gz\", \"digest\": \"sha256:$DSHA\"}]/"
+  printf '{"id": %s, "tag_name": "%s", "draft": false, "target_commitish": "%s", "html_url": "https://github.example/owner/fakepkg/releases/%s", "body": "- Fix.\\n\\n<!-- cran-submission: fakepkg %s -->"}' \
+    "$1" "$2" "$SHA" "$1" "${2#v}"
 }
 answer "$R/releases?per_page=100" "[$(published 7 v1.0.1)]"
 answer "$R/git/matching-refs/tags/v1.0.1" '[{"ref": "refs/tags/v1.0.1"}]'
@@ -391,16 +369,10 @@ has "it warns" "$out" "::warning title=Published before CRAN lists it::"
 is "it writes nothing" "$(cat "$SCRATCH/writes")" ""
 p3m_lists 1.0.1
 
-section "a published release after a resubmission moved the branch on"
-cran_tarball 'f <- function() 2'
-out=$(run)
-has "it fails" "$out" "::error title=CRAN's tarball differs from the release's::"
-is "it merges and bumps nothing" "$(order)" "POST $R/issues/12/comments"
-has "the comment says the release is not finished" "$(cat "$SCRATCH/writes")" "so the release is not finished"
-cran_tarball 'f <- function() 1'
+section "a published release whose target carries another version"
 answer "$R/contents/DESCRIPTION?ref=$SHA" "{\"content\": \"$(b64 $'Package: fakepkg\nVersion: 1.0.0\n')\"}"
 out=$(run)
-has "a target that carries another version fails too" "$out" "::error title=The release's target is not fakepkg 1.0.1::"
+has "it fails" "$out" "::error title=The release's target is not fakepkg 1.0.1::"
 is "and merges nothing" "$(order)" "POST $R/issues/12/comments"
 answer "$R/contents/DESCRIPTION?ref=$SHA" "{\"content\": \"$DESC_REL\"}"
 
@@ -431,7 +403,7 @@ has "no release is started after the time limit" "$out" "fakepkg 1.0.1 is on P3M
 answer "$R/pulls/12" '{"changed_files": 3, "head": {"ref": "release-1.0.1", "repo": {"full_name": "owner/fakepkg"}}, "base": {"ref": "main"}}'
 
 section "versions compare as R's package_version() does"
-answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1 fakepkg_1.0.1.tar.gz "sha256:$DSHA")]"
+answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1)]"
 answer "$R/git/matching-refs/tags/v1.0.1" '[]'
 answer "$R/pulls?state=open&per_page=100" "[{\"number\": 12, \"author_association\": \"OWNER\", \"user\": {\"login\": \"maint\", \"type\": \"User\"}, \"head\": {\"repo\": {\"full_name\": \"owner/fakepkg\"}}, \"body\": \"$MARK\"}]"
 p3m_lists 1.0-1.0
@@ -444,18 +416,9 @@ p3m_lists 1.0.1
 
 section "a four-component release"
 V=1.4.2.1
-rm -rf "$SCRATCH/pkg4" "$SCRATCH/cranpkg4"
-cp -r "$SCRATCH/pkg" "$SCRATCH/pkg4"
-sed -i "s/^Version: .*/Version: $V/" "$SCRATCH/pkg4/fakepkg/DESCRIPTION"
-DRAFT4=$SCRATCH/dl/fakepkg_$V.tar.gz
-tar -czf "$DRAFT4" -C "$SCRATCH/pkg4" fakepkg
-cp -r "$SCRATCH/pkg4" "$SCRATCH/cranpkg4"
-printf 'Repository: CRAN\nDate/Publication: 2026-11-05 12:00:00 UTC\n' >>"$SCRATCH/cranpkg4/fakepkg/DESCRIPTION"
-tar -czf "$SRV/cran/src/contrib/fakepkg_$V.tar.gz" -C "$SCRATCH/cranpkg4" fakepkg
 p3m_lists $V
 NEWS4=$'# fakepkg 1.4.2.1 (2026-11-02)\n\n- Patch.\n\n'"$NEWS_REL"
-answer "$R/releases?per_page=100" "[$(draft 7 v$V fakepkg_$V.tar.gz "sha256:$(sha256sum "$DRAFT4" | cut -d' ' -f1)")]"
-answer_raw "$R/releases/assets/70" "$DRAFT4"
+answer "$R/releases?per_page=100" "[$(draft 7 v$V)]"
 answer "$R/pulls?state=open&per_page=100" "[{\"number\": 12, \"author_association\": \"OWNER\", \"user\": {\"login\": \"maint\", \"type\": \"User\"}, \"head\": {\"repo\": {\"full_name\": \"owner/fakepkg\"}}, \"body\": \"<!-- release-checklist: fakepkg $V -->\"}]"
 answer "$R/git/matching-refs/tags/v$V" '[]'
 answer "$R/pulls/12" "{\"changed_files\": 3, \"head\": {\"ref\": \"release-$V\", \"repo\": {\"full_name\": \"owner/fakepkg\"}}, \"base\": {\"ref\": \"main\"}}"
@@ -482,28 +445,7 @@ has "with the compare link from the four-component tag" "$w" "Changes since v1.4
 has "the bump's commit says so" "$w" "message=Bump version to 1.4.2.1.9000"
 has "the release branch moves" "$(order)" "PATCH $R/git/refs/heads/release-1.4.2.1|PUT $R/pulls/12/merge"
 has "it writes the published release" "$(cat "$SCRATCH/output")" $'published<<EOF_PUBLISHED\nfakepkg 1.4.2.1\nEOF_PUBLISHED'
-answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1 fakepkg_1.0.1.tar.gz "sha256:$DSHA")]"
-answer_raw "$R/releases/assets/70" "$DRAFT"
+answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1)]"
 p3m_lists 1.0.1
-
-section "compare"
-cran_tarball 'f <- function() 1'
-succeeds "the tarballs match but for what CRAN writes" "$HERE/release-status.sh" compare "$SRV/cran/src/contrib/fakepkg_1.0.1.tar.gz" "$DRAFT"
-chmod +x "$SCRATCH/cranpkg/fakepkg/R/f.R"
-tar -czf "$SCRATCH/other.tar.gz" -C "$SCRATCH/cranpkg" fakepkg
-out=$("$HERE/release-status.sh" compare "$SCRATCH/other.tar.gz" "$DRAFT" || echo "exit $?")
-has "an executable bit counts" "$out" "fakepkg/R/f.R	f x"
-has "as a difference" "$out" "exit 1"
-echo 'not a tarball' >"$SCRATCH/broken.tar.gz"
-out=$("$HERE/release-status.sh" compare "$SCRATCH/broken.tar.gz" "$DRAFT" 2>&1 || echo "exit $?")
-has "a tarball that cannot be unpacked is an error" "$out" "exit 2"
-cran_tarball 'f <- function() 1'
-printf 'Packaged: another day\n' >>"$SCRATCH/cranpkg/fakepkg/DESCRIPTION"
-tar -czf "$SCRATCH/other.tar.gz" -C "$SCRATCH/cranpkg" fakepkg
-fails "a field CRAN does not write counts" "$HERE/release-status.sh" compare "$SCRATCH/other.tar.gz" "$DRAFT"
-cran_tarball 'f <- function() 1'
-rm "$SCRATCH/cranpkg/fakepkg/R/f.R"
-tar -czf "$SCRATCH/other.tar.gz" -C "$SCRATCH/cranpkg" fakepkg
-fails "a missing file counts" "$HERE/release-status.sh" compare "$SCRATCH/other.tar.gz" "$DRAFT"
 
 done_testing
