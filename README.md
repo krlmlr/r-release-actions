@@ -409,9 +409,11 @@ What a run does:
 - For a draft whose version the index lists, it takes these steps in order, and stops at the first that fails:
   - **check**: it checks that the draft's target is a full commit SHA, as the submission writes it,
     and that `DESCRIPTION` there carries the package and the version.
-    A target that does not, or several drafts of the version, fail the run, and nothing is tagged.
-    It does not read CRAN's tarball or the draft's asset:
-    that CRAN accepted the upload the draft records is the release session's check at acceptance.
+    Where the index lists a later version, it also checks with a `HEAD` request that CRAN published this one:
+    `<package>_X.Y.Z.tar.gz` is in CRAN's `src/contrib/` or `src/contrib/Archive/<package>/`.
+    A target that does not, a version CRAN never published, or several drafts of the version fail the run, and nothing is tagged;
+    for a version CRAN never published, the comment says to delete its draft, as for an abandoned version.
+    The action does not compare the tarballs: the maintainer compares CRAN's tarball with the draft's asset at acceptance.
   - **tag**: it writes the annotated tag `vX.Y.Z` on the draft's target,
     with `<package> X.Y.Z`, a blank line and the version's `NEWS.md` section at that commit as its message.
     A tag that exists on the target already is kept; one on another commit fails the run, since a tag is never moved.
@@ -446,7 +448,7 @@ The bump checks that the branch it writes to carries the released version, or it
 A dry run holds the same token, because only a token that can write sees draft releases, and writes nothing:
 its summary shows what a real run would tag, publish, commit, merge and close, and the comment it would write.
 The run checks out nothing and runs none of the package's code.
-Its downloads are bounded so that one accepted release fits well within the job's 30 minutes,
+Its requests to P3M and CRAN are bounded so that one accepted release fits well within the job's 30 minutes,
 and one run per repository runs at a time, never cancelled.
 The calling job grants `contents: write` to tag, publish and commit, and `pull-requests: write` to merge, close and comment.
 

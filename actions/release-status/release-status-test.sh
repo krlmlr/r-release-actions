@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck source-path=SCRIPTDIR
-# Check release-status.sh offline, against a fake P3M served on 127.0.0.1 and a `gh` stub:
-# nothing reaches GitHub or P3M.
+# Check release-status.sh offline, against a fake P3M and CRAN served on 127.0.0.1 and a `gh` stub:
+# nothing reaches GitHub, P3M or CRAN.
 #
 #   1. Without a draft, or with a version P3M does not list yet, the run is green and writes nothing.
 #   2. On the default path, a real run checks the target, writes the annotated tag with the NEWS.md section,
@@ -12,7 +12,8 @@
 #      where the branch refuses the push, the bump is handed over and the pull request stays open.
 #   5. A merge of the default branch that conflicts is handed over after the tag and the release, and the run stays green.
 #   6. A tag on the target is kept, and a tag elsewhere fails.
-#   7. A target that is no SHA or carries another version fails; a later version on P3M still finishes an older draft;
+#   7. A target that is no SHA or carries another version fails; a later version on P3M still finishes an older draft
+#      whose tarball CRAN holds, and stops one CRAN never published or cannot be asked about;
 #      a release branch that does not reach the target, one from a fork, or one carrying another version is handed over;
 #      the default branch or the open pull requests that cannot be read fail before any write.
 #   8. A published release whose checklist pull request is open is finished by the next run, after a kill
@@ -36,10 +37,11 @@ HEAD=1111111111111111111111111111111111111111
 MAIN=2222222222222222222222222222222222222222
 SUMMARY=$SCRATCH/summary.md
 
-# --- the fake P3M -------------------------------------------------------------
+# --- the fake P3M and CRAN ----------------------------------------------------
 
 SRV=$SCRATCH/srv
-mkdir -p "$SRV/p3m/src/contrib"
+ARCHIVED=$SRV/cran/src/contrib/Archive/fakepkg/fakepkg_1.0.1.tar.gz
+mkdir -p "$SRV/p3m/src/contrib" "${ARCHIVED%/*}"
 p3m_lists() { # <version>
   printf 'Package: other\nVersion: 1.0\n\nPackage: fakepkg\nVersion: %s\n' "$1" | gzip >"$SRV/p3m/src/contrib/PACKAGES.gz"
 }
@@ -61,7 +63,7 @@ done
   exit 1
 }
 export no_proxy=127.0.0.1 NO_PROXY=127.0.0.1
-export P3M_REPO_URL=http://127.0.0.1:$PORT/p3m
+export P3M_REPO_URL=http://127.0.0.1:$PORT/p3m CRAN_URL=http://127.0.0.1:$PORT/cran
 
 run() {
   local rc=0 out
@@ -129,6 +131,7 @@ answer "$R/issues/12/comments?per_page=100" '[]'
 section "the default path"
 out=$(run)
 has "it succeeds" "$out" "exit 0"
+hasnt "it asks CRAN nothing when P3M lists the version" "$(cat "$SCRATCH/server.log")" "/cran/"
 is "it tags, publishes, merges, bumps, merges the pull request and comments, in that order" "$(order)" \
   "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/merges|POST $R/git/blobs|POST $R/git/blobs|POST $R/git/trees|POST $R/git/commits|PATCH $R/git/refs/heads/release-1.0.1|PUT $R/pulls/12/merge|POST $R/issues/12/comments"
 w=$(cat "$SCRATCH/writes")
@@ -254,8 +257,17 @@ answer "$R/contents/DESCRIPTION?ref=$SHA" "{\"content\": \"$DESC_REL\"}"
 
 section "P3M lists a later version"
 p3m_lists 1.0.2
+out=$(run)
+has "a draft CRAN never published fails" "$out" "::error title=CRAN never published fakepkg 1.0.1::"
+is "and writes only the comment" "$(order)" "POST $R/issues/12/comments"
+has "which says to delete the draft" "$(cat "$SCRATCH/writes")" "delete its draft, as for an abandoned version"
+out=$(CRAN_URL=http://127.0.0.1:1 run)
+has "a CRAN that cannot be asked fails" "$out" "::error title=CRAN cannot be read::"
+hasnt "and tags nothing" "$(order)" "git/tags"
+echo tarball >"$ARCHIVED"
 out=$(run --dry-run)
 has "an older draft still finishes" "$out" "exit 0"
+has "once CRAN's archive holds its tarball" "$(cat "$SUMMARY")" "CRAN holds \`fakepkg_1.0.1.tar.gz\`, so it published 1.0.1."
 has "saying so" "$(cat "$SUMMARY")" "P3M lists fakepkg 1.0.2, later than 1.0.1"
 has "and it would publish it, not as the latest" "$(cat "$SUMMARY")" "Would publish the draft, not as the latest release, since P3M lists fakepkg 1.0.2."
 out=$(run)
@@ -278,6 +290,7 @@ has "components compare as numbers" "$(cat "$SUMMARY")" "P3M lists fakepkg 1.0.1
 has "and one accepted release is finished per run" "$(cat "$SUMMARY")" "fakepkg 1.0.9 is on P3M, and is left for the next run"
 answer "$R/releases?per_page=100" "[$(draft 7 v1.0.1)]"
 p3m_lists 1.0.1
+rm "$ARCHIVED"
 
 section "a release branch that does not reach the released commit"
 answer "$R/compare/$SHA...release-1.0.1" '{"status": "diverged"}'

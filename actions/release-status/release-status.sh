@@ -12,9 +12,12 @@
 #     A run writes to at most one release whose version is listed, and starts none after RELEASE_STATUS_START_LIMIT seconds;
 #     the others are left for the next run, and one that is only handed over, warned about or stopped does not count.
 #     For a draft whose version is listed, in this order, stopping at the first step that fails:
-#       1. check    checks that the draft's target is a full SHA whose DESCRIPTION carries the package and version;
-#                   a target that does not, or several drafts of the version, fail, and nothing is tagged.
-#                   Whether CRAN publishes the submitted tarball is the release session's check at acceptance, not this one.
+#       1. check    checks that the draft's target is a full SHA whose DESCRIPTION carries the package and version,
+#                   and, where P3M lists a later version, that CRAN published this one: a HEAD request finds
+#                   `<package>_<version>.tar.gz` in CRAN_URL/src/contrib/ or its Archive/<package>/;
+#                   a target that does not, a version CRAN never published, or several drafts of the version fail,
+#                   and nothing is tagged.
+#                   It does not compare the tarballs: the maintainer compares CRAN's tarball with the draft's asset at acceptance.
 #       2. tag      writes the annotated tag `v<version>` on the draft's target, with `<package> <version>`,
 #                   a blank line and the version's NEWS.md section at that commit as its message;
 #                   a tag that exists on the target is kept, and one on another commit fails.
@@ -42,12 +45,14 @@
 # Environment:
 #   GH_REPO, GH_TOKEN    the repository, owner/name, and a token with `contents: write` and `pull-requests: write`
 #   GH                   the gh command, default `gh`; release-status-test.sh stubs it
-#   P3M_REPO_URL         default https://packagemanager.posit.co/cran/latest; release-status-test.sh points it at a local server
+#   P3M_REPO_URL         default https://packagemanager.posit.co/cran/latest
+#   CRAN_URL             default https://cran.r-project.org; release-status-test.sh points both at a local server
 #   RELEASE_STATUS_START_LIMIT  the seconds after which no release is started, default 600
 #   GITHUB_OUTPUT        receives `published`, one `<package> <version>` per line for each release this run published
 #   GITHUB_STEP_SUMMARY, GITHUB_ACTIONS, GITHUB_SERVER_URL, GITHUB_RUN_ID
 #
-# The download of the P3M index is bounded to at most 3 attempts of 2 minutes, so that a run fits the workflow's job timeout.
+# Requests are bounded, so that a run fits the workflow's job timeout:
+# the P3M index takes at most 3 attempts of 2 minutes, and the HEAD request at most 2 attempts of 2 minutes at each of CRAN's 2 URLs.
 #
 # Exit status: 0 when nothing failed, 1 when a version could not be checked, tagged, published or looked up, 2 on a usage error.
 
@@ -79,6 +84,8 @@ export GH_REPO=$repo
 gh=${GH:-gh}
 p3m=${P3M_REPO_URL:-https://packagemanager.posit.co/cran/latest}
 p3m=${p3m%/}
+cran=${CRAN_URL:-https://cran.r-project.org}
+cran=${cran%/}
 index_url=$p3m/src/contrib/PACKAGES.gz
 bot='github-actions[bot]'
 run_url="${GITHUB_SERVER_URL:-https://github.com}/$repo/actions/runs/${GITHUB_RUN_ID:-0}"
@@ -528,15 +535,33 @@ gh pr merge $pr --merge"
   report "$pr" "✅"
 }
 
+# Exit 0 when CRAN answers a HEAD request for <url> with success, 1 when it answers 404, and 2 otherwise, appending to curl.err.
+cran_has() { # <url>
+  local code
+  code=$(curl --head --silent --show-error --location --retry 1 --connect-timeout 30 --max-time 120 \
+    --output /dev/null --write-out '%{http_code}' "$1" 2>>"$work/curl.err") || return 2
+  case $code in
+    2??) return 0 ;;
+    404) return 1 ;;
+  esac
+  echo "HTTP $code from $1" >>"$work/curl.err"
+  return 2
+}
+
 # Step 1 for a draft, and again for a published release before its finish:
-# the target is a full SHA whose DESCRIPTION carries the version.
+# the target is a full SHA whose DESCRIPTION carries the version,
+# and, where P3M lists a later version than <version>, CRAN holds its tarball in src/contrib/ or the archive.
 # <kind> is `draft` or `release`. Stops the version with a failure, reported on <pr>, and exit 1 otherwise.
 check_release() { # <kind> <package> <version> <target> <url> <pr>
-  local kind=$1 pkg=$2 version=$3 target=$4 url=$5 pr=$6 nothing
-  local dir=$work/$pkg-$version
+  local kind=$1 pkg=$2 version=$3 target=$4 url=$5 pr=$6 nothing abandoned cur=0 arc=0
+  local dir=$work/$pkg-$version base="${pkg}_${version}.tar.gz"
   mkdir -p "$dir"
   nothing="nothing was tagged or published"
-  [ "$kind" = draft ] || nothing="nothing was merged or bumped"
+  abandoned="delete its draft, as for an abandoned version."
+  if [ "$kind" != draft ]; then
+    nothing="nothing was merged or bumped"
+    abandoned="a maintainer turns the release back into a draft, or deletes it, and closes its checklist pull request."
+  fi
   if ! valid_sha "$target"; then
     STOP_DID="the $kind's target \`$target\` is no full commit SHA, so the submitted commit is unknown; $nothing." \
       STOP_LEFT="set the $kind's target to the full SHA of the commit the accepted submission uploaded, recorded in its attempt comment; the next run finishes the release." \
@@ -559,6 +584,26 @@ check_release() { # <kind> <package> <version> <target> <url> <pr>
     return 1
   fi
   did "The $kind's target $(commit_link "$target") carries $title."
+  version_eq "$served" "$version" && return 0
+  : >"$work/curl.err"
+  cran_has "$cran/src/contrib/$base" || cur=$?
+  [ "$cur" -eq 0 ] || cran_has "$cran/src/contrib/Archive/$pkg/$base" || arc=$?
+  if [ "$cur" -eq 0 ] || [ "$arc" -eq 0 ]; then
+    did "CRAN holds \`$base\`, so it published $version."
+    return 0
+  fi
+  if [ "$cur" -eq 1 ] && [ "$arc" -eq 1 ]; then
+    STOP_DID="P3M lists $pkg $served, and CRAN holds no \`$base\` in src/contrib/ or its archive, so CRAN never published $version; $nothing." \
+      STOP_LEFT="CRAN never published $version: $abandoned" \
+      stop "$pr" "CRAN never published $title" \
+      "P3M lists $pkg $served, later than $version, and neither $cran/src/contrib/$base nor its archive copy exists, so CRAN never published $version; $nothing." -- \
+      "CRAN never published $version: $abandoned"
+    return 1
+  fi
+  failure "$title" "CRAN cannot be read" \
+    "Asking CRAN for $cran/src/contrib/$base and its archive copy failed: $(tail -n 1 "$work/curl.err"); $nothing." "$work/curl.err" -- \
+    "The next scheduled run tries again, or dispatch the workflow later."
+  return 1
 }
 
 # --- a published release whose checklist pull request is open ---------------

@@ -39,8 +39,9 @@ jobs:
       group: release-status-${{ github.repository }}
       cancel-in-progress: false
     # A run writes to at most one accepted release, leaves any other for the next run, and starts none after 10 minutes.
-    # Its one download is bounded: the P3M index takes at most 3 attempts of 2 minutes (6 minutes),
-    # which leaves the rest of the 30 minutes for the calls to GitHub.
+    # Its requests are bounded: the P3M index takes at most 3 attempts of 2 minutes (6 minutes),
+    # and, where P3M lists a later version, the HEAD request at most 2 attempts of 2 minutes at each of CRAN's 2 URLs (8 minutes):
+    # a release started before minute 10 ends its requests by minute 18, which leaves 12 minutes for the calls to GitHub.
     timeout-minutes: 30
     permissions:
       contents: write
