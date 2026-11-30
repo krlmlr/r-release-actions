@@ -13,7 +13,7 @@
 #   3. `report` never fails, and reports a deadline in CRAN's package database with its date, a failed setup step,
 #      a checked tarball that could not be taken,
 #      help pages without `\value`, a stale or differently knitted README, URLs, spelling, and the problems of
-#      `R CMD check`, run with CRAN's incoming checks on the tarball, its incoming feasibility NOTE on its own;
+#      `R CMD check`, run with CRAN's incoming checks on the tarball, its incoming feasibility problem on its own;
 #      a check that cannot run is reported as not run, a finding's details reach the log with workflow commands stopped,
 #      and a long report is cut to fit an environment variable; it reads nothing from GitHub.
 #      The URL check runs against stand-ins for urlchecker 1.x and 2.x, whose 2.0.0 stops on a finding by default.
@@ -454,6 +454,12 @@ Found the following (possibly) invalid URLs:
     From: README.md
     Status: 301
     Message: Moved Permanently
+
+Found the following (possibly) invalid DOIs:
+  DOI: 10.1000/gone
+    From: DESCRIPTION
+    Status: Not Found
+    Message: 404
 ::error::injected from the check
 * checking examples ... OK
 * DONE
@@ -466,7 +472,7 @@ o=$(cat "$SCRATCH/output")
 has "the NOTE quotes its URL, Status and Message lines" "$o" \
   "- ⚠️ **CRAN incoming feasibility:** the check's incoming feasibility is a NOTE: \
 \`URL: http://example.org/moved (moved to https://example.org/moved)\`; \`Status: 301\`; \`Message: Moved Permanently\`; \
-CRAN's reviewers read it."
+\`DOI: 10.1000/gone\`; \`Status: Not Found\`; \`Message: 404\`; CRAN's reviewers read it."
 has "in the run's warning too" "$out" "::warning title=CRAN incoming feasibility::the check's incoming feasibility is a NOTE: \
 \`URL: http://example.org/moved"
 has "the overall status is still reported" "$o" "- ⚠️ **R CMD check:** \`fakepkg_1.0.1.tar.gz\`: 1 NOTE."
@@ -481,12 +487,19 @@ stopped() { # <log> <text>: `yes` when <text> appears only where workflow comman
 is "a URL's text cannot issue a workflow command" "$(stopped "$out" "injected from a URL")" yes
 is "nor the check log's" "$(stopped "$out" "injected from the check")" yes
 has "and commands resume after it" "$out" "::group::Spelling"
+is "with the token that stopped them" "$(stopped "$out" "::group::Spelling")" no
+is "every stop is resumed" "$(grep -c '^::stop-commands::' <<<"$out")" \
+  "$(awk '/^::stop-commands::/ { t["::" substr($0, 18) "::"] = 1 } ($0 in t) { n++ } END { print n + 0 }' <<<"$out")"
 for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do printf '  URL: https://example.org/%s\n' "$n"; done >"$SCRATCH/urls"
 { echo "* checking CRAN incoming feasibility ... NOTE"; cat "$SCRATCH/urls"; echo "Status: 1 NOTE"; } >"$STUB/00check.log"
 out=$(run report "$PKG" "$SCRATCH/out" "$SCRATCH/fakepkg_1.0.1.tar.gz")
 o=$(cat "$SCRATCH/output")
 has "many URLs are cut after 15 lines" "$o" "\`URL: https://example.org/15\`; and 2 more lines; CRAN's reviewers read it."
 hasnt "the rest is in the details only" "$o" "\`URL: https://example.org/16\`"
+printf '* checking CRAN incoming feasibility ... WARNING\n  URL: https://example.org/w\n* DONE\nStatus: 1 WARNING\n' >"$STUB/00check.log"
+out=$(run report "$PKG" "$SCRATCH/out" "$SCRATCH/fakepkg_1.0.1.tar.gz")
+has "a WARNING is reported with its level" "$(cat "$SCRATCH/output")" \
+  "the check's incoming feasibility is a WARNING: \`URL: https://example.org/w\`;"
 printf '* checking CRAN incoming feasibility ... [3s/9s] OK\n* checking examples ... NOTE\nStatus: 1 NOTE\n' >"$STUB/00check.log"
 out=$(run report "$PKG" "$SCRATCH/out" "$SCRATCH/fakepkg_1.0.1.tar.gz")
 hasnt "another NOTE is not an incoming feasibility finding" "$(cat "$SCRATCH/output")" "CRAN incoming feasibility"
@@ -517,7 +530,7 @@ print.urlchecker_db <- function(x, ...) {
 }
 EOF
   "$REAL_RSCRIPT" --vanilla -e 'install.packages(commandArgs(TRUE)[[1]], lib = commandArgs(TRUE)[[2]], repos = NULL, type = "source", quiet = TRUE)' \
-    "$src" "$lib" >"$SCRATCH/install-$1.log" 2>&1 || { cat "$SCRATCH/install-$1.log"; exit 1; }
+    "$src" "$lib" >"$SCRATCH/install-$1.log" 2>&1 || { cat "$SCRATCH/install-$1.log" >&2; exit 1; }
   printf '%s' "$lib"
 }
 LIB2=$(fake_urlchecker 2.0.0 'path = ".", db = NULL, parallel = TRUE, pool = NULL, progress = TRUE, fail = TRUE')

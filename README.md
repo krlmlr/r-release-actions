@@ -341,8 +341,8 @@ What a run does, job by job:
     Without a green check run holding the tarball, or when taking it fails, this check is reported as not run,
     quoting the error of the step that took it, with a link to the job.
     It is reported as not run, too, when the package's dependencies could not be installed.
-    A NOTE from the check of CRAN incoming feasibility is reported on its own as well,
-    quoting its `URL:`, `Status:` and `Message:` lines, because CRAN's reviewers read it.
+    A NOTE, WARNING or ERROR from the check of CRAN incoming feasibility is reported on its own as well,
+    quoting its `URL:`, `DOI:`, `Status:` and `Message:` lines, because CRAN's reviewers read it.
 
   A check that cannot run, such as a knit that fails, is reported as not run.
   A finding's details go to the job's log as well as to the report, with workflow commands stopped while they print.

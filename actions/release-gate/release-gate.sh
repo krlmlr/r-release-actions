@@ -25,7 +25,8 @@
 #     a README.md older than README.Rmd in the git history or different from a fresh knit,
 #     URLs that urlchecker flags, words that spelling flags, and, with a tarball,
 #     `R CMD check --as-cran --no-manual` on it with CRAN's incoming checks,
-#     whose incoming feasibility NOTE is a finding of its own that quotes its `URL:`, `Status:` and `Message:` lines.
+#     whose incoming feasibility NOTE, WARNING or ERROR is a finding of its own that quotes its `URL:`, `DOI:`,
+#     `Status:` and `Message:` lines.
 #     A check that cannot run is reported as such. A finding's details go to the log, with workflow commands stopped,
 #     and to the report. Writes `report`, Markdown, to GITHUB_OUTPUT.
 #     It holds no token: the package's own code runs here.
@@ -624,15 +625,18 @@ if (NROW(res) > 0) { print(res); quit(status = 3) }' || rc=$?
       else
         finding "R CMD check" "\`$name\`: ${status:-no status, exit status $rc}." "$out/check.problems"
       fi
-      # The incoming feasibility NOTE, which holds the URLs that CRAN's own check flags, on its own.
-      awk '/^\* / { keep = ($0 ~ /^\* checking CRAN incoming feasibility .* NOTE$/) } keep' "$log" >"$out/incoming"
+      # The incoming feasibility problem, which holds the URLs and DOIs that CRAN's own check flags, on its own.
+      awk '/^\* / { keep = ($0 ~ /^\* checking CRAN incoming feasibility .* (NOTE|WARNING|ERROR)$/) } keep' "$log" >"$out/incoming"
       if [ -s "$out/incoming" ]; then
-        local quoted
-        quoted=$(sed -n 's/^[[:space:]]\{1,\}\(\(URL\|Status\|Message\): .*\)$/\1/p' "$out/incoming" | tr -d '`\r' |
-          awk -v q=$'\x60' 'NR <= 15 { printf "%s%s%s%s", (NR > 1 ? "; " : ""), q, $0, q }
+        local level quoted
+        level=$(head -n 1 "$out/incoming" | awk '{ print $NF }')
+        quoted=$(sed -n 's/^[[:space:]]\{1,\}\(\(URL\|DOI\|Status\|Message\): .*\)$/\1/p' "$out/incoming" | tr -d '`\r' |
+          awk -v q=$'\x60' 'NR <= 15 {
+              printf "%s%s%s%s", (NR > 1 ? "; " : ""), q, (length($0) > 300 ? substr($0, 1, 300) " [...]" : $0), q
+            }
             END { if (NR > 15) printf "; and %d more lines", NR - 15 }')
         finding "CRAN incoming feasibility" \
-          "the check's incoming feasibility is a NOTE${quoted:+: $quoted}; CRAN's reviewers read it." \
+          "the check's incoming feasibility is a $level${quoted:+: $quoted}; CRAN's reviewers read it." \
           "$out/incoming"
       fi
     fi
