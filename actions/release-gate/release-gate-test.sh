@@ -13,8 +13,10 @@
 #   3. `report` never fails, and reports a deadline in CRAN's package database with its date, a failed setup step,
 #      a checked tarball that could not be taken,
 #      help pages without `\value`, a stale or differently knitted README, URLs, spelling, and the problems of
-#      `R CMD check`, run with CRAN's incoming checks on the tarball; a check that cannot run is reported as not run,
+#      `R CMD check`, run with CRAN's incoming checks on the tarball, its incoming feasibility NOTE on its own;
+#      a check that cannot run is reported as not run, a finding's details reach the log with workflow commands stopped,
 #      and a long report is cut to fit an environment variable; it reads nothing from GitHub.
+#      The URL check runs against stand-ins for urlchecker 1.x and 2.x, whose 2.0.0 stops on a finding by default.
 #   4. `job-url` finds the job among the run's jobs, and falls back to the run with a notice.
 #
 # Usage:
@@ -59,11 +61,14 @@ done
 export BIOC_URL=file://$BIOC
 
 # Rscript answers urlchecker, spelling and the README's knit from $STUB, and runs anything else, the database read included.
+# When $STUB/urls.lib names a library, the URL check runs in R against the stand-in urlchecker installed there.
 REAL_RSCRIPT=$(command -v Rscript)
 cat >"$SCRATCH/bin/Rscript" <<EOF
 #!/usr/bin/env bash
 case "\$*" in
-  *urlchecker::url_check*) cat "$STUB/urls.out"; exit "\$(cat "$STUB/urls.rc")" ;;
+  *urlchecker::url_check*)
+    if [ -s "$STUB/urls.lib" ]; then R_LIBS=\$(cat "$STUB/urls.lib") exec "$REAL_RSCRIPT" "\$@"; fi
+    cat "$STUB/urls.out"; exit "\$(cat "$STUB/urls.rc")" ;;
   *spelling::spell_check_package*) cat "$STUB/spelling.out"; exit "\$(cat "$STUB/spelling.rc")" ;;
   *rmarkdown::render*)
     echo "knit in \$PWD" >>"$STUB/knit.log"
@@ -315,6 +320,7 @@ has "a missing argument is a usage error" "$(run hard "$PKG")" "exit 2"
 section "report: everything clean"
 # A clean stub state: no finding anywhere.
 clean_stubs() {
+  : >"$STUB/urls.lib"
   : >"$STUB/urls.out"
   echo 0 >"$STUB/urls.rc"
   : >"$STUB/spelling.out"
@@ -412,6 +418,11 @@ Maintainer: 'A <a@example.org>'
 New submission
 * checking examples ... WARNING"
 hasnt "and not those that did" "$o" "code/documentation mismatches"
+has "the incoming feasibility NOTE is a finding of its own" "$o" \
+  "- ⚠️ **CRAN incoming feasibility:** the check's incoming feasibility is a NOTE; CRAN's reviewers read it."
+has "with a warning in the run" "$out" "::warning title=CRAN incoming feasibility::"
+has "a finding's details reach the log" "$out" "https://example.org/gone 404 Not Found"
+has "and so do the check's" "$out" "* checking examples ... WARNING"
 has "details are in a block three backticks cannot close" "$o" '````text'
 { printf 'https://example.org/%0400d\n' 0; seq 70; } >"$STUB/urls.out"
 out=$(run report "$PKG" "$SCRATCH/out" "$SCRATCH/fakepkg_1.0.1.tar.gz")
@@ -431,6 +442,106 @@ o=$(cat "$SCRATCH/output")
 has "a long report is cut" "$o" "[Cut to fit: the run's summary page has the rest.]"
 has "closing its blocks" "$o" "$(printf '[Cut to fit: the run'"'"'s summary page has the rest.]\n\n</details>')"
 is "and stays far below the 128 KiB of an environment variable" "$(($(wc -c <"$SCRATCH/output") < 61000))" 1
+
+section "report: URLs in CRAN's incoming checks"
+cat >"$STUB/00check.log" <<'LOG'
+* using log directory
+* checking CRAN incoming feasibility ... [3s/9s] NOTE
+Maintainer: 'A <a@example.org>'
+
+Found the following (possibly) invalid URLs:
+  URL: http://example.org/moved (moved to https://example.org/moved)
+    From: README.md
+    Status: 301
+    Message: Moved Permanently
+::error::injected from the check
+* checking examples ... OK
+* DONE
+Status: 1 NOTE
+LOG
+printf '  URL  Status Message\n1 https://example.org/gone 404 Not Found\n::error title=x::injected from a URL\n' >"$STUB/urls.out"
+echo 3 >"$STUB/urls.rc"
+out=$(run report "$PKG" "$SCRATCH/out" "$SCRATCH/fakepkg_1.0.1.tar.gz")
+o=$(cat "$SCRATCH/output")
+has "the NOTE quotes its URL, Status and Message lines" "$o" \
+  "- ⚠️ **CRAN incoming feasibility:** the check's incoming feasibility is a NOTE: \
+\`URL: http://example.org/moved (moved to https://example.org/moved)\`; \`Status: 301\`; \`Message: Moved Permanently\`; \
+CRAN's reviewers read it."
+has "in the run's warning too" "$out" "::warning title=CRAN incoming feasibility::the check's incoming feasibility is a NOTE: \
+\`URL: http://example.org/moved"
+has "the overall status is still reported" "$o" "- ⚠️ **R CMD check:** \`fakepkg_1.0.1.tar.gz\`: 1 NOTE."
+# Each text from the package reaches the log between a stop and a resume of workflow commands.
+stopped() { # <log> <text>: `yes` when <text> appears only where workflow commands are stopped
+  awk -v t="$2" '
+    /^::stop-commands::/ { token = "::" substr($0, 18) "::"; next }
+    token != "" && $0 == token { token = ""; next }
+    index($0, t) { if (token == "") bad = 1; seen = 1 }
+    END { print (seen && !bad) ? "yes" : "no" }' <<<"$1"
+}
+is "a URL's text cannot issue a workflow command" "$(stopped "$out" "injected from a URL")" yes
+is "nor the check log's" "$(stopped "$out" "injected from the check")" yes
+has "and commands resume after it" "$out" "::group::Spelling"
+for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do printf '  URL: https://example.org/%s\n' "$n"; done >"$SCRATCH/urls"
+{ echo "* checking CRAN incoming feasibility ... NOTE"; cat "$SCRATCH/urls"; echo "Status: 1 NOTE"; } >"$STUB/00check.log"
+out=$(run report "$PKG" "$SCRATCH/out" "$SCRATCH/fakepkg_1.0.1.tar.gz")
+o=$(cat "$SCRATCH/output")
+has "many URLs are cut after 15 lines" "$o" "\`URL: https://example.org/15\`; and 2 more lines; CRAN's reviewers read it."
+hasnt "the rest is in the details only" "$o" "\`URL: https://example.org/16\`"
+printf '* checking CRAN incoming feasibility ... [3s/9s] OK\n* checking examples ... NOTE\nStatus: 1 NOTE\n' >"$STUB/00check.log"
+out=$(run report "$PKG" "$SCRATCH/out" "$SCRATCH/fakepkg_1.0.1.tar.gz")
+hasnt "another NOTE is not an incoming feasibility finding" "$(cat "$SCRATCH/output")" "CRAN incoming feasibility"
+
+section "report: urlchecker 1.x and 2.x"
+# Stand-ins for urlchecker: url_check() answers the URLs in $STUB/urls.fake and records its arguments;
+# 2.0.0 prints them and stops when `fail` is TRUE, its default, and 1.x has no `fail`.
+fake_urlchecker() { # <version> <formals>
+  local src=$SCRATCH/urlchecker-$1 lib=$SCRATCH/lib-$1
+  mkdir -p "$src/R" "$lib"
+  printf 'Package: urlchecker\nVersion: %s\nTitle: Stand-In\nDescription: Stand-in.\nLicense: MIT\n' "$1" >"$src/DESCRIPTION"
+  printf 'export(url_check)\nS3method(print, urlchecker_db)\n' >"$src/NAMESPACE"
+  cat >"$src/R/url_check.R" <<EOF
+url_check <- function($2) {
+  a <- as.list(match.call())[-1]
+  writeLines(paste(names(a), vapply(a, deparse, ""), sep = "="), "$STUB/urls.args")
+  urls <- readLines("$STUB/urls.fake")
+  res <- structure(data.frame(URL = urls, stringsAsFactors = FALSE), class = c("urlchecker_db", "data.frame"))
+  if (isTRUE(get0("fail", inherits = FALSE)) && NROW(res) > 0) {
+    print(res)
+    stop("Found ", NROW(res), " invalid URLs.")
+  }
+  res
+}
+print.urlchecker_db <- function(x, ...) {
+  cat(paste0("x Error: ", x\$URL, " 301 Moved Permanently"), sep = "\n")
+  invisible(x)
+}
+EOF
+  "$REAL_RSCRIPT" --vanilla -e 'install.packages(commandArgs(TRUE)[[1]], lib = commandArgs(TRUE)[[2]], repos = NULL, type = "source", quiet = TRUE)' \
+    "$src" "$lib" >"$SCRATCH/install-$1.log" 2>&1 || { cat "$SCRATCH/install-$1.log"; exit 1; }
+  printf '%s' "$lib"
+}
+LIB2=$(fake_urlchecker 2.0.0 'path = ".", db = NULL, parallel = TRUE, pool = NULL, progress = TRUE, fail = TRUE')
+LIB1=$(fake_urlchecker 1.0.1 'path = ".", db = NULL, parallel = TRUE, pool = NULL, progress = TRUE')
+for v in 2.0.0:"$LIB2" 1.0.1:"$LIB1"; do
+  printf '%s' "${v#*:}" >"$STUB/urls.lib"
+  echo "http://example.org/moved" >"$STUB/urls.fake"
+  out=$(run report "$PKG" "$SCRATCH/out")
+  o=$(cat "$SCRATCH/output")
+  has "urlchecker ${v%%:*}: a URL is a finding" "$o" "- ⚠️ **URLs:** urlchecker flags URLs"
+  has "with urlchecker's answer" "$o" "x Error: http://example.org/moved 301 Moved Permanently"
+  has "in the log too" "$out" "x Error: http://example.org/moved 301 Moved Permanently"
+  hasnt "not a failure to run" "$o" "urlchecker failed"
+  has "without a progress bar" "$(cat "$STUB/urls.args")" "progress=FALSE"
+  if [ "${v%%:*}" = 2.0.0 ]; then
+    has "told not to stop on a finding" "$(cat "$STUB/urls.args")" "fail=FALSE"
+  else
+    hasnt "without \`fail\`, which it does not know" "$(cat "$STUB/urls.args")" "fail"
+  fi
+  : >"$STUB/urls.fake"
+  out=$(run report "$PKG" "$SCRATCH/out")
+  has "no URL is clean" "$(cat "$SCRATCH/output")" "- ✅ **URLs:** urlchecker flags none."
+done
+: >"$STUB/urls.lib"
 
 section "report: a README.Rmd committed after README.md"
 printf -- '---\noutput: github_document\n---\n\nThe new README.\n' >"$PKG/README.Rmd"
