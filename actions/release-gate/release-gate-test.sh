@@ -2,6 +2,8 @@
 # shellcheck source-path=SCRIPTDIR
 # Check release-gate.sh offline, against package checkouts written here, a CRAN package database written here,
 # and stubs of urlchecker, spelling, the README's knit and `R CMD check`: nothing reaches CRAN.
+# The stub of urlchecker is an R package in two versions, 1.x and 2.x, whose `url_check()` answers from $STUB,
+# so that the gate's own R code runs against both.
 #
 #   1. `hard` passes a release that meets every requirement, and reports each check.
 #   2. `hard` passes a four-component release such as 1.4.2.1, and fails, each with its own error, on a development version, `Remotes`, a dependency on a source outside CRAN
@@ -12,8 +14,10 @@
 #      and a database that cannot be read; one failure does not hide another. A deadline is not a hard check.
 #   3. `report` never fails, and reports a deadline in CRAN's package database with its date, a failed setup step,
 #      a checked tarball that could not be taken,
-#      help pages without `\value`, a stale or differently knitted README, URLs, spelling, and the problems of
-#      `R CMD check`, run with CRAN's incoming checks on the tarball; a check that cannot run is reported as not run,
+#      help pages without `\value`, a stale or differently knitted README, URLs with urlchecker 1.x and 2.x, spelling,
+#      and the problems of `R CMD check`, run with CRAN's incoming checks on the tarball, the URLs that its NOTE on
+#      CRAN incoming feasibility flags on their own; a finding's details are in the log as well;
+#      a check that cannot run is reported as not run,
 #      and a long report is cut to fit an environment variable; it reads nothing from GitHub.
 #   4. `job-url` finds the job among the run's jobs, and falls back to the run with a notice.
 #
@@ -58,12 +62,51 @@ for r in bioc:limma data/annotation:org.Hs.eg.db data/experiment:airway; do
 done
 export BIOC_URL=file://$BIOC
 
-# Rscript answers urlchecker, spelling and the README's knit from $STUB, and runs anything else, the database read included.
+# urlchecker's stub, version 2 as on CRAN and version 1 without `fail`: `url_check()` prints $STUB/urls.out as its
+# result, which has a row when $STUB/urls.rc is 3; it fails on a result unless `fail = FALSE`, as urlchecker 2.0.0 does,
+# and quits with any other status after printing $STUB/urls.out.
 REAL_RSCRIPT=$(command -v Rscript)
+mkdir -p "$SCRATCH/urlchecker-src/R"
+printf 'Package: urlchecker\nVersion: 2.0.0\nTitle: Stub\nDescription: Stub.\nLicense: MIT\n' \
+  >"$SCRATCH/urlchecker-src/DESCRIPTION"
+printf 'export(url_check)\nS3method(print, stub_db)\n' >"$SCRATCH/urlchecker-src/NAMESPACE"
+cat >"$SCRATCH/urlchecker-src/R/stub.R" <<'EOF'
+url_check <- function(path = ".", db = NULL, parallel = TRUE, pool = NULL, progress = TRUE, fail = TRUE) {
+  stub <- Sys.getenv("URLCHECKER_STUB")
+  out <- readLines(file.path(stub, "urls.out"))
+  rc <- as.integer(readLines(file.path(stub, "urls.rc")))
+  if (progress) cat("[progress bar]\n")
+  if (!rc %in% c(0, 3)) {
+    writeLines(out)
+    quit(status = rc)
+  }
+  res <- structure(data.frame(URL = rep("u", if (rc == 3) 1 else 0)), class = c("stub_db", "data.frame"), out = out)
+  if (fail && nrow(res) > 0) {
+    print(res)
+    stop("Found 1 invalid URL.")
+  }
+  res
+}
+print.stub_db <- function(x, ...) {
+  writeLines(attr(x, "out"))
+  invisible(x)
+}
+EOF
+for v in 2 1; do
+  mkdir -p "$SCRATCH/urlchecker$v"
+  if [ "$v" = 1 ]; then
+    sed -i 's/^Version: .*/Version: 1.0.1/' "$SCRATCH/urlchecker-src/DESCRIPTION"
+    sed -i 's/, fail = TRUE//; s/if (fail \&\& /if (FALSE \&\& /' "$SCRATCH/urlchecker-src/R/stub.R"
+  fi
+  "$(dirname "$REAL_RSCRIPT")/R" CMD INSTALL --no-test-load -l "$SCRATCH/urlchecker$v" "$SCRATCH/urlchecker-src" >/dev/null 2>&1
+done
+# Rscript runs urlchecker's stub, answers spelling and the README's knit from $STUB, and runs anything else,
+# the database read included.
 cat >"$SCRATCH/bin/Rscript" <<EOF
 #!/usr/bin/env bash
 case "\$*" in
-  *urlchecker::url_check*) cat "$STUB/urls.out"; exit "\$(cat "$STUB/urls.rc")" ;;
+  *urlchecker::url_check*)
+    R_LIBS="$SCRATCH/urlchecker\$(cat "$STUB/urls.ver")" URLCHECKER_STUB="$STUB" exec "$REAL_RSCRIPT" "\$@" ;;
   *spelling::spell_check_package*) cat "$STUB/spelling.out"; exit "\$(cat "$STUB/spelling.rc")" ;;
   *rmarkdown::render*)
     echo "knit in \$PWD" >>"$STUB/knit.log"
@@ -317,6 +360,7 @@ section "report: everything clean"
 clean_stubs() {
   : >"$STUB/urls.out"
   echo 0 >"$STUB/urls.rc"
+  echo 2 >"$STUB/urls.ver"
   : >"$STUB/spelling.out"
   echo 0 >"$STUB/spelling.rc"
   echo 0 >"$STUB/knit.rc"
@@ -404,6 +448,8 @@ has "with the difference" "$o" "+Another README."
 is "the checkout's README.md is left alone" "$(cat "$PKG/README.md")" "The README."
 has "URLs are reported" "$o" "- ⚠️ **URLs:** urlchecker flags URLs"
 has "with urlchecker's answer" "$o" "https://example.org/gone 404 Not Found"
+has "which is in the log too" "$out" "https://example.org/gone 404 Not Found"
+hasnt "without urlchecker's progress bar" "$out" "[progress bar]"
 has "spelling is reported" "$o" "- ⚠️ **Spelling:** spelling flags words"
 has "with the words" "$o" "teh   foo.Rd:3"
 has "R CMD check's status is reported" "$o" "- ⚠️ **R CMD check:** \`fakepkg_1.0.1.tar.gz\`: 1 WARNING, 1 NOTE."
@@ -413,6 +459,33 @@ New submission
 * checking examples ... WARNING"
 hasnt "and not those that did" "$o" "code/documentation mismatches"
 has "details are in a block three backticks cannot close" "$o" '````text'
+has "the incoming checks' NOTE is a finding of its own" "$o" \
+  "- ⚠️ **CRAN incoming feasibility:** \`R CMD check --as-cran\` notes CRAN incoming feasibility"
+# urlchecker 1.x, which takes no `fail`, and a NOTE on CRAN incoming feasibility that flags a URL.
+echo 1 >"$STUB/urls.ver"
+cat >"$STUB/00check.log" <<'LOG'
+* using log directory
+* checking CRAN incoming feasibility ... [10s/52s] NOTE
+Maintainer: 'A <a@example.org>'
+
+Found the following (possibly) invalid URLs:
+  URL: https://example.org/slow
+    From: README.md
+    Status: Error
+    Message: Operation timed out after 60004 milliseconds with 0 bytes received
+* checking package namespace information ... OK
+* DONE
+Status: 1 NOTE
+LOG
+out=$(run report "$PKG" "$SCRATCH/out" "$SCRATCH/fakepkg_1.0.1.tar.gz")
+o=$(cat "$SCRATCH/output")
+has "urlchecker 1.x's findings are reported" "$o" "- ⚠️ **URLs:** urlchecker flags URLs"
+has "the NOTE's URLs are a finding of their own" "$o" \
+  "- ⚠️ **CRAN incoming feasibility:** \`R CMD check --as-cran\` notes URLs that CRAN's incoming checks flag"
+# shellcheck disable=SC2016  # Markdown backticks
+has "quoting each URL with its status" "$o" "$(printf '````text\n  URL: https://example.org/slow\n    Status: Error\n````')"
+has "in the log too" "$out" "$(printf '  URL: https://example.org/slow\n    Status: Error')"
+echo 2 >"$STUB/urls.ver"
 { printf 'https://example.org/%0400d\n' 0; seq 70; } >"$STUB/urls.out"
 out=$(run report "$PKG" "$SCRATCH/out" "$SCRATCH/fakepkg_1.0.1.tar.gz")
 o=$(cat "$SCRATCH/output")

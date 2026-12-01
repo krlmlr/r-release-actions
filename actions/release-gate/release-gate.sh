@@ -24,7 +24,8 @@
 #     a checked tarball that could not be taken (TARBALL_OUTCOME), help pages documenting functions without `\value`,
 #     a README.md older than README.Rmd in the git history or different from a fresh knit,
 #     URLs that urlchecker flags, words that spelling flags, and, with a tarball,
-#     `R CMD check --as-cran --no-manual` on it with CRAN's incoming checks.
+#     `R CMD check --as-cran --no-manual` on it with CRAN's incoming checks, whose NOTE on CRAN incoming feasibility
+#     is a finding of its own, quoting the URLs it flags. A finding's details go to the log as well as to the report.
 #     A check that cannot run is reported as such. Writes `report`, Markdown, to GITHUB_OUTPUT.
 #     It holds no token: the package's own code runs here.
 #   job-url
@@ -437,15 +438,20 @@ cmd_report() {
   : >"$items"
   : >"$more"
   clean() { printf -- '- ✅ **%s:** %s\n' "$1" "$2" >>"$items"; }
+  # The details go to the job's log as well as to the report, so that the log alone shows what was found.
+  more() { # <check> <details file>
+    details "$1" "$2" >>"$more"
+    excerpt "$2" "$max_lines"
+  }
   finding() { # <check> <text> [<details file>]
     printf -- '- ⚠️ **%s:** %s\n' "$1" "$2" >>"$items"
     warn "$1" "$2"
-    [ -z "${3:-}" ] || details "$1" "$3" >>"$more"
+    [ -z "${3:-}" ] || more "$1" "$3"
   }
   unrun() { # <check> <text> [<details file>]
     printf -- '- ⏭️ **%s:** not run: %s\n' "$1" "$2" >>"$items"
     warn "$1 not run" "$2"
-    [ -z "${3:-}" ] || details "$1" "$3" >>"$more"
+    [ -z "${3:-}" ] || more "$1" "$3"
   }
   # Runs an R expression in the package directory: 0 is clean, 3 a finding, anything else a failure to run.
   r_check() { # <log> <expression>
@@ -546,7 +552,11 @@ and fix them in this release. The deadline stays until CRAN accepts a fixed vers
 
   group "URLs"
   rc=0
-  r_check "$out/urls.log" 'res <- urlchecker::url_check("."); if (nrow(res) > 0) { print(res); quit(status = 3) }' || rc=$?
+  # urlchecker 2.0.0 fails on a finding by default, with status 1; `fail = FALSE` returns it, where urlchecker takes it.
+  # shellcheck disable=SC2016  # R code
+  r_check "$out/urls.log" 'check <- urlchecker::url_check; args <- list(".", progress = FALSE)
+if ("fail" %in% names(formals(check))) args$fail <- FALSE
+res <- do.call(check, args); if (nrow(res) > 0) { print(res); quit(status = 3) }' || rc=$?
   case "$rc" in
     0) clean "URLs" "urlchecker flags none." ;;
     3) finding "URLs" "urlchecker flags URLs, which CRAN's incoming checks flag too." "$out/urls.log" ;;
@@ -603,6 +613,18 @@ and fix them in this release. The deadline stays until CRAN accepts a fixed vers
         clean "R CMD check" "\`$name\`: OK with CRAN's incoming checks."
       else
         finding "R CMD check" "\`$name\`: ${status:-no status, exit status $rc}." "$out/check.problems"
+      fi
+      # The incoming checks' NOTE, a finding of its own, with the URLs it flags and their status.
+      awk '/^\* / { keep = ($0 ~ /^\* checking CRAN incoming feasibility .* NOTE$/) } keep' "$log" >"$out/incoming"
+      if [ -s "$out/incoming" ]; then
+        grep -E '^ *(URL|Status):' "$out/incoming" >"$out/incoming.urls" || :
+        if [ -s "$out/incoming.urls" ]; then
+          finding "CRAN incoming feasibility" "\`R CMD check --as-cran\` notes URLs that CRAN's incoming checks flag: \
+fix them, or drop them." "$out/incoming.urls"
+        else
+          finding "CRAN incoming feasibility" "\`R CMD check --as-cran\` notes CRAN incoming feasibility, which CRAN's \
+reviewers read." "$out/incoming"
+        fi
       fi
     fi
   fi
