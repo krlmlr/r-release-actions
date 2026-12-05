@@ -24,8 +24,11 @@
 #     a checked tarball that could not be taken (TARBALL_OUTCOME), help pages documenting functions without `\value`,
 #     a README.md older than README.Rmd in the git history or different from a fresh knit,
 #     URLs that urlchecker flags, words that spelling flags, and, with a tarball,
-#     `R CMD check --as-cran --no-manual` on it with CRAN's incoming checks.
-#     A check that cannot run is reported as such. Writes `report`, Markdown, to GITHUB_OUTPUT.
+#     `R CMD check --as-cran --no-manual` on it with CRAN's incoming checks,
+#     whose incoming feasibility NOTE, WARNING or ERROR is a finding of its own that quotes its `URL:`, `DOI:`,
+#     `Status:` and `Message:` lines.
+#     A check that cannot run is reported as such. A finding's details go to the log, with workflow commands stopped,
+#     and to the report. Writes `report`, Markdown, to GITHUB_OUTPUT.
 #     It holds no token: the package's own code runs here.
 #   job-url
 #     Writes `job-url`, the URL of the job named JOB_NAME among the run's jobs, which a reusable workflow's caller
@@ -162,6 +165,19 @@ excerpt() { # <file> <n>
 details() { # <summary> <file>
   # shellcheck disable=SC2016  # Markdown backticks
   printf '\n<details><summary>%s</summary>\n\n````text\n%s\n````\n\n</details>\n' "$1" "$(excerpt "$2" "$max_lines")"
+}
+
+# A file in the log, with workflow commands stopped, so that the package's text cannot issue one.
+log_file() { # <file>
+  local token
+  if in_actions; then
+    token=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+    echo "::stop-commands::$token"
+    awk '{ print }' "$1"
+    echo "::$token::"
+  else
+    awk '{ print }' "$1"
+  fi
 }
 
 # `yes` when a DCF file has the field, `no` otherwise.
@@ -440,12 +456,12 @@ cmd_report() {
   finding() { # <check> <text> [<details file>]
     printf -- '- ⚠️ **%s:** %s\n' "$1" "$2" >>"$items"
     warn "$1" "$2"
-    [ -z "${3:-}" ] || details "$1" "$3" >>"$more"
+    [ -z "${3:-}" ] || { log_file "$3"; details "$1" "$3" >>"$more"; }
   }
   unrun() { # <check> <text> [<details file>]
     printf -- '- ⏭️ **%s:** not run: %s\n' "$1" "$2" >>"$items"
     warn "$1 not run" "$2"
-    [ -z "${3:-}" ] || details "$1" "$3" >>"$more"
+    [ -z "${3:-}" ] || { log_file "$3"; details "$1" "$3" >>"$more"; }
   }
   # Runs an R expression in the package directory: 0 is clean, 3 a finding, anything else a failure to run.
   r_check() { # <log> <expression>
@@ -546,7 +562,12 @@ and fix them in this release. The deadline stays until CRAN accepts a fixed vers
 
   group "URLs"
   rc=0
-  r_check "$out/urls.log" 'res <- urlchecker::url_check("."); if (nrow(res) > 0) { print(res); quit(status = 3) }' || rc=$?
+  # urlchecker 2.0.0 stops on a finding unless `fail = FALSE`, which 1.x does not know.
+  # shellcheck disable=SC2016  # R code
+  r_check "$out/urls.log" 'args <- list(".", progress = FALSE)
+if ("fail" %in% names(formals(urlchecker::url_check))) args$fail <- FALSE
+res <- do.call(urlchecker::url_check, args)
+if (NROW(res) > 0) { print(res); quit(status = 3) }' || rc=$?
   case "$rc" in
     0) clean "URLs" "urlchecker flags none." ;;
     3) finding "URLs" "urlchecker flags URLs, which CRAN's incoming checks flag too." "$out/urls.log" ;;
@@ -603,6 +624,20 @@ and fix them in this release. The deadline stays until CRAN accepts a fixed vers
         clean "R CMD check" "\`$name\`: OK with CRAN's incoming checks."
       else
         finding "R CMD check" "\`$name\`: ${status:-no status, exit status $rc}." "$out/check.problems"
+      fi
+      # The incoming feasibility problem, which holds the URLs and DOIs that CRAN's own check flags, on its own.
+      awk '/^\* / { keep = ($0 ~ /^\* checking CRAN incoming feasibility .* (NOTE|WARNING|ERROR)$/) } keep' "$log" >"$out/incoming"
+      if [ -s "$out/incoming" ]; then
+        local level quoted
+        level=$(head -n 1 "$out/incoming" | awk '{ print $NF }')
+        quoted=$(sed -n 's/^[[:space:]]\{1,\}\(\(URL\|DOI\|Status\|Message\): .*\)$/\1/p' "$out/incoming" | tr -d '`\r' |
+          awk -v q=$'\x60' 'NR <= 15 {
+              printf "%s%s%s%s", (NR > 1 ? "; " : ""), q, (length($0) > 300 ? substr($0, 1, 300) " [...]" : $0), q
+            }
+            END { if (NR > 15) printf "; and %d more lines", NR - 15 }')
+        finding "CRAN incoming feasibility" \
+          "the check's incoming feasibility is a $level${quoted:+: $quoted}; CRAN's reviewers read it." \
+          "$out/incoming"
       fi
     fi
   fi

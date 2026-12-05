@@ -333,7 +333,7 @@ What a run does, job by job:
     the report points at CRAN's check results;
   - help pages with a `\usage` section and without a `\value` section, leaving out pages of data sets and of the package;
   - `README.md`, when `README.Rmd` was committed after it, or when knitting `README.Rmd` gives another `README.md`;
-  - the URLs that `urlchecker::url_check()` flags;
+  - the URLs that `urlchecker::url_check()` flags, with urlchecker 1.x or 2.x;
   - the words that `spelling::spell_check_package()` flags;
   - `R CMD check --as-cran --no-manual` with CRAN's incoming checks, the remote ones included,
     on the tarball that the check workflow built and checked, taken as the submission takes it.
@@ -341,8 +341,11 @@ What a run does, job by job:
     Without a green check run holding the tarball, or when taking it fails, this check is reported as not run,
     quoting the error of the step that took it, with a link to the job.
     It is reported as not run, too, when the package's dependencies could not be installed.
+    A NOTE, WARNING or ERROR from the check of CRAN incoming feasibility is reported on its own as well,
+    quoting its `URL:`, `DOI:`, `Status:` and `Message:` lines, because CRAN's reviewers read it.
 
   A check that cannot run, such as a knit that fails, is reported as not run.
+  A finding's details go to the job's log as well as to the report, with workflow commands stopped while they print.
 - **report** updates the release gate's comment on the checklist pull request:
   whether the release is ready, which is whether **hard** passed, then the result of each check.
   A report too long for a comment is cut, and the run's summary page has all of it.
