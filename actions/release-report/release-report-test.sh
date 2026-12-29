@@ -205,6 +205,21 @@ answer "repos/owner/fakepkg/pulls/11" "$(closed "$(pull 11 NONE 'release-app[bot
 found owner/fakepkg 11
 out=$(REQUIRE=true run find fakepkg 1.0.1)
 is "a merged one by an App from a branch of the repository counts" "$(cat "$SCRATCH/output")" "pr=11"
+section "find: the most recently merged of several"
+answer "repos/owner/fakepkg/pulls/21" "$(closed "$(pull 21 NONE maint "$MARK")" 2026-01-03T00:00:00Z)"
+answer "repos/owner/fakepkg/pulls/22" "$(closed "$(pull 22 NONE maint "$MARK")" 2026-01-05T00:00:00Z)"
+answer "repos/owner/fakepkg/pulls/23" "$(closed "$(pull 23 NONE maint "$MARK")" 2026-01-04T00:00:00Z)"
+answer "repos/owner/fakepkg/pulls/24" "$(closed "$(pull 24 NONE stranger "$MARK")" 2026-01-06T00:00:00Z)"
+found owner/fakepkg 21 22 23 24
+out=$(MERGED=latest run find fakepkg 1.0.1)
+is "MERGED latest takes it from those that count, and writes the others" "$(cat "$SCRATCH/output")" "also=#23 #21
+pr=22"
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+has "without it, several fail a real run" "$out" "There is 3 merged pull requests (#22 #23 #21)"
+answer "$PULLS" "[$(pull 9 NONE other "$MARK"), $(pull 10 NONE maint "$MARK")]"
+out=$(MERGED=latest run find fakepkg 1.0.1)
+is "and MERGED latest chooses none of several open ones" "$(cat "$SCRATCH/output")" "pr="
+answer "$PULLS" '[]'
 section "find: merged pull requests that cannot be read"
 found owner/fakepkg 7 99
 out=$(REQUIRE=true run find fakepkg 1.0.1)
@@ -216,8 +231,8 @@ has "where none is required, it warns" "$out" "::warning title=The merged pull r
 has "and goes on" "$out" "exit 0"
 is "with an empty output, not the one it could read" "$(cat "$SCRATCH/output")" "pr="
 hasnt "and does not claim that there is no merged one" "$out" "no merged one"
-out=$(MERGED=required run find fakepkg 1.0.1)
-has "MERGED required fails all the same" "$out" "::error title=The merged pull requests cannot be read::"
+out=$(MERGED=latest run find fakepkg 1.0.1)
+has "MERGED latest fails all the same" "$out" "::error title=The merged pull requests cannot be read::"
 answer_fail "$(search owner/fakepkg)" "gh: API rate limit exceeded (HTTP 403)"
 out=$(run find fakepkg 1.0.1)
 has "a search over the rate limit warns as well" "$out" "failed: gh: API rate limit exceeded (HTTP 403)."
@@ -406,8 +421,19 @@ out=$(RESUBMIT=true run submitted 7 fakepkg 1.0.1)
 hasnt "the checklist pull request itself, merged, is not named again" "$out" "Attempts on a merged pull request"
 found owner/fakepkg 7 99
 out=$(run submitted 9 fakepkg 1.0.1)
-has "where merged ones cannot be read, it warns" "$out" "::warning title=Attempts on merged pull requests unknown::"
+has "where a merged one cannot be read, it warns" "$out" \
+  "::warning title=Attempts on merged pull requests unknown::Looking for attempts of fakepkg 1.0.1 on merged pull requests failed: gh: Not Found (HTTP 404)."
+has "still names the attempts on the others" "$out" "::warning title=Attempts on a merged pull request::"
 has "and passes" "$out" "exit 0"
+found owner/fakepkg 21 7
+out=$(run submitted 9 fakepkg 1.0.1)
+has "as where the comments of one cannot be read" "$out" "::warning title=Attempts on merged pull requests unknown::"
+has "with the attempts on the next one" "$out" "(#7: https://github.example/comment/52), which #9 does not count"
+answer "repos/owner/fakepkg/issues/21/comments?per_page=100" \
+  "[$(comment 71 someone '<!-- cran-submission-attempt: fakepkg 1.0.1 -->'), $(comment 72 'github-actions[bot]' '<!-- release-report: cran-submission -->'), $(comment 73 'github-actions[bot]' '<!-- cran-submission-attempt: fakepkg 1.0.0 -->')]"
+found owner/fakepkg 21
+out=$(run submitted 9 fakepkg 1.0.1)
+hasnt "there too, only the bot's attempt comments of the version count" "$out" "::warning"
 out=$(run submitted 7 fakepkg 1.0.1)
 has "while an attempt on the checklist pull request still refuses" "$out" "::error title=fakepkg 1.0.1 was submitted before::"
 found owner/fakepkg

@@ -83,6 +83,20 @@ draft() { # <id> <tag>
 # The order of the writes, one method and path per line.
 order() { grep -E '^(POST|PATCH|PUT|DELETE) ' "$SCRATCH/writes" | cut -d' ' -f1-2 | paste -s -d '|' -; }
 
+# The handed-over commands, pasted as one block, stop where `git merge` fails: nothing is committed or pushed.
+stops_at_conflict() { # <name> <writes>
+  mkdir -p "$SCRATCH/conflict"
+  # shellcheck disable=SC2016  # sed addresses, not expansions
+  sed -n '/^```sh$/,/^```$/p' <<<"$2" | sed '1d;$d' >"$SCRATCH/block.sh"
+  # shellcheck disable=SC2016  # expanded by the stub
+  printf '#!/bin/sh\necho "git $*" >>"%s"\n[ "$1" != merge ]\n' "$SCRATCH/git.log" >"$SCRATCH/conflict/git"
+  printf '#!/bin/sh\n' >"$SCRATCH/conflict/curl"
+  chmod +x "$SCRATCH/conflict/git" "$SCRATCH/conflict/curl"
+  : >"$SCRATCH/git.log"
+  PATH="$SCRATCH/conflict:$PATH" bash "$SCRATCH/block.sh" >/dev/null 2>&1 || true
+  has "$1 stops the commands at the merge" "$(tail -n 1 "$SCRATCH/git.log")" "git merge --no-edit"
+}
+
 NEWS_REL=$'# fakepkg 1.0.1 (2026-11-02)\n\n- Fix.\n\n# fakepkg 1.0.0\n\n- First.\n'
 answer "$R/releases?per_page=100" "[{\"id\": 3, \"tag_name\": \"v1.0.0\", \"draft\": false, \"body\": \"<!-- cran-submission: fakepkg 1.0.0 -->\"}]"
 answer "$R/pulls?state=open&per_page=100" '[]'
@@ -190,8 +204,9 @@ is "it tags, publishes and comments, and merges nothing" "$(order)" \
   "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/merges|POST $R/issues/12/comments"
 w=$(cat "$SCRATCH/writes")
 has "the comment names the conflict" "$w" "conflicts, as a hotfix's merge does"
-has "and hands over the commands" "$w" "git merge origin/main"
+has "and hands over the commands" "$w" "git merge --no-edit origin/main"
 has "including the bump" "$w" "bash -s -- . owner/fakepkg main"
+stops_at_conflict "the conflict" "$w"
 answer_fail "POST $R/merges" ""
 
 section "a release pull request that cannot be merged"
@@ -244,15 +259,39 @@ has "with a default branch that does not reach the released commit, the run stay
 is "and merges and bumps nothing either" "$(order)" \
   "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/issues/12/comments"
 w=$(cat "$SCRATCH/writes")
+hasnt "a single one names no others" "$w" "Other merged pull requests"
 has "the comment says that the commit is missing" "$w" "the comparison does not show that \`main\` reaches the released commit"
 has "and that a squash merge looks the same" "$w" "or after a squash or rebase merge"
-has "and hands over its merge" "$w" "git merge $SHA"
-has "before the bump" "${w#*"git merge $SHA"}" "git commit -am 'Bump version to 1.0.1.9000'"
-answer "$R/compare/$SHA...main" '{"status": "ahead"}'
+has "where only the bump may be left" "$w" "leave out the line \`git merge\`, and land only the bump"
+has "and hands over its merge" "$w" "git merge --no-edit $SHA"
+has "before the bump" "${w#*"git merge --no-edit $SHA"}" "git commit -am 'Bump version to 1.0.1.9000'"
+stops_at_conflict "a conflict" "$w"
+# Several merged ones, as when each resubmission had its own: the comment goes to the one merged last.
+answer "$R/pulls/14" "$(jq '.number = 14 | .merged_at = "2026-01-04T03:04:05Z"' <<<"$merged_pull")"
+answer "$R/pulls/13" "$(jq '.number = 13 | .merged_at = "2026-01-03T03:04:05Z"' <<<"$merged_pull")"
+answer "$R/issues/14/comments?per_page=100" '[]'
+answer "$search" '{"total_count": 3, "incomplete_results": false, "items": [{"number": 12}, {"number": 14}, {"number": 13}]}'
+for status in diverged ahead; do
+  answer "$R/compare/$SHA...main" "{\"status\": \"$status\"}"
+  out=$(run)
+  has "several merged ones, default branch $status: the run stays green" "$out" "exit 0"
+  is "it tags, publishes and comments on the one merged last" "$(order)" \
+    "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/issues/14/comments"
+  w=$(cat "$SCRATCH/writes")
+  has "naming the others" "$w" "Other merged pull requests carry the checklist marker of fakepkg 1.0.1 as well: #13 #12."
+  if [ "$status" = diverged ]; then
+    has "and handing over the merge" "$w" "git merge --no-edit $SHA"
+  else
+    has "and handing over the bump alone" "$w" "\`main\` reaches the released commit"
+  fi
+done
 answer_fail "$search" "gh: API rate limit exceeded (HTTP 403)"
 out=$(run)
 has "a search that fails stops the draft" "$out" "::error title=The checklist pull request cannot be found::"
 is "before anything is written, so that the next run finishes it" "$(cat "$SCRATCH/writes")" ""
+has "with the cause as text" "$out" \
+  "::error title=The checklist pull request cannot be found::The merged pull requests cannot be read: Searching the merged pull requests of owner/fakepkg failed: gh: API rate limit exceeded (HTTP 403). Nothing was written."
+has "and the way out" "$out" "an open one is found without the search"
 answer_fail "$search" ""
 answer "$search" '{"total_count": 0, "incomplete_results": false, "items": []}'
 out=$(run)

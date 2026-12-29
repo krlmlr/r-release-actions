@@ -48,8 +48,9 @@
 #   GH_TOKEN, GH_REPO    a token with `pull-requests: write` (`read` for `find`), and the repository, owner/name
 #   GH                   the gh command, default `gh`; release-report-test.sh stubs it
 #   REQUIRE              `find`: `true` fails without exactly one checklist pull request
-#   MERGED               `find`: `false` takes an open pull request only; `required` looks for merged ones, and fails
-#                        when that fails, even without REQUIRE; default `true`
+#   MERGED               `find`: `false` takes an open pull request only; `latest`, for the release status, takes the most recently
+#                        merged of several, writes the others to GITHUB_OUTPUT as `also`, and fails when the search for them fails,
+#                        even without REQUIRE; default `true`
 #   RESUBMIT, DRY_RUN    `submitted`: `true` lets a version submitted before through, or only warns about it
 #   RESULTS              `status`: one `<job>=<result>` per line, as `needs.<job>.result` gives it
 #   DETAILS              `status`: Markdown appended below the job results, may be empty
@@ -230,13 +231,17 @@ cmd_builders() {
 }
 
 # One line per pull request merged with <marker> in its body, each as <row filter> prints it.
+# Fails when one cannot be read, after printing the others.
 merged_candidates() { # <package> <version> <marker> <row filter>
-  local numbers number
+  local numbers number row rc=0
   numbers=$("$gh" api "$(merged_search "$repo" "$1" "$2")" --jq "$merged_numbers_jq") || return 1
   for number in $numbers; do
-    "$gh" api "repos/$repo/pulls/$number" \
-      --jq "select(.merged_at and ((.body // \"\") | contains(\"$3\"))) | $4" || return 1
+    # A failed call prints GitHub's answer, which is no row.
+    row=$("$gh" api "repos/$repo/pulls/$number" \
+      --jq "select(.merged_at and ((.body // \"\") | contains(\"$3\"))) | $4") || { rc=1; continue; }
+    [ -z "$row" ] || printf '%s\n' "$row"
   done
+  return "$rc"
 }
 
 cmd_find() {
@@ -247,9 +252,9 @@ cmd_find() {
   errf=$(mktemp)
   # shellcheck disable=SC2064  # expand now
   trap "rm -f '$errf'" EXIT
-  # A merged pull request also carries the branch it was merged into where that is not the default branch.
+  # A merged pull request also carries the branch it was merged into where that is not the default branch, and when it was merged.
   local row="[.number, .author_association, .user.login, .user.type, (.head.repo.full_name // \"-\"), (($first_line_jq) == \"$marker\"),
-    (if .merged_at and .base.ref != .base.repo.default_branch then .base.ref else \"-\" end)] | @tsv"
+    (if .merged_at and .base.ref != .base.repo.default_branch then .base.ref else \"-\" end), .merged_at] | @tsv"
   # The marker counts only as the body's first line: a body that quotes text from elsewhere, such as release notes,
   # must not make a pull request the checklist.
   # A bot account (type `Bot`, login `<app>[bot]`) has no collaborator permission to read. Its pull request counts
@@ -278,7 +283,7 @@ cmd_find() {
       [ "${MERGED:-true}" != false ] || break
       none="no open pull request, and no merged one,"
       found=$(merged_candidates "$pkg" "$version" "$marker" "$row" 2>"$errf") || {
-        if [ "${REQUIRE:-false}" = true ] || [ "${MERGED:-true}" = required ]; then
+        if [ "${REQUIRE:-false}" = true ] || [ "${MERGED:-true}" = latest ]; then
           fail "Checklist" "The merged pull requests cannot be read" "Searching the merged pull requests of $repo failed: $(head -n 1 "$errf")." -- \
             "Check that the calling job grants \`pull-requests: read\`, then dispatch the workflow again; the search's rate limit passes within a minute."
         fi
@@ -287,8 +292,10 @@ cmd_find() {
         found=''
         none="no open pull request, and the merged ones cannot be read, so none is known"
       }
+      # The most recently merged one first.
+      found=$(printf '%s\n' "$found" | LC_ALL=C sort -s -r -t $'\t' -k 8,8)
     fi
-    while IFS=$'\t' read -r number assoc login type head first into; do
+    while IFS=$'\t' read -r number assoc login type head first into _; do
       [ -n "$number" ] || continue
       if [ "$first" != true ]; then
         others+="#$number by $login (the marker is not the body's first line) "
@@ -345,6 +352,14 @@ cmd_find() {
     warn "Checklist pull request ignored" "Ignored ${others}: the checklist pull request starts its body with the marker \
 and is opened by someone with write access or by an App from a branch of $repo."
   n=$(count_lines "$trusted")
+  if [ "$n" -gt 1 ] && [ "$state" = merged ] && [ "${MERGED:-true}" = latest ]; then
+    local also
+    also=$(printf '%s\n' "$trusted" | sed '1d; s/^/#/' | paste -s -d ' ' -)
+    trusted=${trusted%%$'\n'*}
+    n=1
+    warn "Several merged checklist pull requests" "#$trusted, the most recently merged one, counts; $also start their bodies with $marker as well."
+    output also "$also"
+  fi
   if [ "$n" -eq 1 ]; then
     say "Checklist pull request: #$trusted"
     summary "- Checklist pull request: #$trusted" ""
@@ -370,7 +385,7 @@ cmd_submitted() {
   [ $# -eq 3 ] || usage
   local pr=$1 pkg=$2 version=$3
   { [[ $pr =~ ^[0-9]+$ ]] && valid_package "$pkg" && valid_version "$version"; } || usage
-  local marker="<!-- cran-submission-attempt: $pkg $version -->" earlier others number numbers errf
+  local marker="<!-- cran-submission-attempt: $pkg $version -->" earlier others='' unread='' number numbers got errf
   errf=$(mktemp)
   # An upload whose confirmation link nobody followed does not show in CRAN's queue; the attempt comment does.
   # Any earlier attempt of the version counts, whatever its commit or tarball: a rebuilt tarball differs in its digest.
@@ -386,24 +401,25 @@ cmd_submitted() {
   # A new checklist pull request for a resubmission hides the attempts of the merged one before it.
   # They only warn, as does a failure to read them: the new pull request may be the way the fix is tracked.
   # Only github-actions[bot] writes them, so who opened that pull request does not matter.
-  if others=$(
-    numbers=$(merged_candidates "$pkg" "$version" "<!-- release-checklist: $pkg $version -->" .number) || exit 1
-    for number in $numbers; do
-      [ "$number" != "$pr" ] || continue
-      "$gh" api --paginate "repos/$repo/issues/$number/comments?per_page=100" \
-        --jq ".[] | select(.user.login == \"$bot\" and (.body | startswith(\"$marker\"))) | \"#$number: \" + .html_url" || exit 1
-    done
-  ) 2>"$errf"; then
-    others=$(printf '%s\n' "$others" | paste -s -d ' ' -)
-    if [ -n "$others" ]; then
-      warn "Attempts on a merged pull request" \
-        "$pkg $version has attempts recorded on a merged pull request ($others), which #$pr does not count: check that CRAN is not still waiting for the confirmation of one."
-      summary "- **Attempts on a merged pull request:** $others; #$pr does not count them, and numbers its own from 1." ""
+  # One that cannot be read does not hide the attempts on the others.
+  numbers=$(merged_candidates "$pkg" "$version" "<!-- release-checklist: $pkg $version -->" .number 2>"$errf") || unread=$(head -n 1 "$errf")
+  for number in $numbers; do
+    [ "$number" != "$pr" ] || continue
+    if got=$("$gh" api --paginate "repos/$repo/issues/$number/comments?per_page=100" \
+      --jq ".[] | select(.user.login == \"$bot\" and (.body | startswith(\"$marker\"))) | \"#$number: \" + .html_url" 2>"$errf"); then
+      [ -z "$got" ] || others+="${others:+ }$(printf '%s\n' "$got" | paste -s -d ' ' -)"
+    else
+      unread=$(head -n 1 "$errf")
     fi
-  else
-    warn "Attempts on merged pull requests unknown" \
-      "Looking for attempts of $pkg $version on merged pull requests failed: $(head -n 1 "$errf"). Only those on #$pr are checked."
+  done
+  if [ -n "$others" ]; then
+    warn "Attempts on a merged pull request" \
+      "$pkg $version has attempts recorded on a merged pull request ($others), which #$pr does not count: check that CRAN is not still waiting for the confirmation of one."
+    summary "- **Attempts on a merged pull request:** $others; #$pr does not count them, and numbers its own from 1." ""
   fi
+  [ -z "$unread" ] ||
+    warn "Attempts on merged pull requests unknown" \
+      "Looking for attempts of $pkg $version on merged pull requests failed: $unread. There may be more than this run names."
   rm -f "$errf"
   earlier=$(printf '%s\n' "$earlier" | paste -s -d ' ' -)
   if [ -z "$earlier" ]; then

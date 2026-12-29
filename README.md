@@ -170,6 +170,7 @@ Each step writes what it read, checked and did to the run's summary, with how to
   a pull request by anyone but an owner, member or collaborator is ignored with a warning, so a stray marker blocks nothing,
   while an owner's, member's or collaborator's fails a real run with GitHub's error and is accepted with a warning on a dry run.
   Two or more pull requests that count fail a real run with "No single checklist pull request".
+  Only the release status, which uploads nothing, takes the most recently merged of several merged ones.
 
   An open pull request takes precedence.
   Without one that counts, a pull request merged into the default branch counts by the same rules,
@@ -458,8 +459,11 @@ What a run does:
       the comment hands over the development bump of the default branch, and the run stays green with a warning.
       Where the default branch does not reach the released commit, the comment hands over its merge as well,
       as when a later fix was submitted from another branch.
-      A squash or rebase merge looks the same, since it brings the content without the commit.
+      A squash or rebase merge looks the same, since it brings the content without the commit:
+      where the content is there already, only the bump is left.
+      Of several merged ones, it comments on the most recently merged, and names the others there.
       When GitHub's search for merged pull requests fails, the run stops before it tags, and the next one takes the draft up again.
+      Where the search keeps failing, an open pull request with the marker is found without it.
 - For a published release whose checklist pull request is open, it requires the index to list the version or a later one,
   and warns and writes nothing otherwise, as for a release published by hand too early.
   It then takes the **check** step again, checks that the tag is on the release's target, and takes the **finish** step.

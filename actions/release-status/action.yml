@@ -4,7 +4,8 @@ description: >
   checks the draft release's target, writes the `vX.Y.Z` tag, publishes the draft,
   and merges the release pull request after the development bump, or, on the fast path,
   commits the bump to the default branch and closes the empty checklist pull request,
-  handing over in a comment what it cannot write, and the bump where the release pull request was merged before;
+  handing over in a comment what it cannot write, and, where the release pull request was merged before,
+  the bump and the merge of a released commit the default branch lacks;
   with release-status.sh beside this file.
   The job needs `contents: write` and `pull-requests: write`, a dry run included, since only such a token sees draft releases.
 
