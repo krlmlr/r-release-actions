@@ -205,13 +205,30 @@ answer "repos/owner/fakepkg/pulls/11" "$(closed "$(pull 11 NONE 'release-app[bot
 found owner/fakepkg 11
 out=$(REQUIRE=true run find fakepkg 1.0.1)
 is "a merged one by an App from a branch of the repository counts" "$(cat "$SCRATCH/output")" "pr=11"
+section "find: merged pull requests that cannot be read"
 found owner/fakepkg 7 99
-out=$(run find fakepkg 1.0.1)
-has "a merged pull request that cannot be read fails with GitHub's error" "$out" \
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+has "one fails a real run with GitHub's error" "$out" \
   "::error title=The merged pull requests cannot be read::Searching the merged pull requests of owner/fakepkg failed: gh: Not Found (HTTP 404)."
-answer "$(search owner/fakepkg)" '{"total_count": 1, "incomplete_results": true, "items": [{"number": 7}]}'
+has "with exit 1" "$out" "exit 1"
 out=$(run find fakepkg 1.0.1)
-has "as does an incomplete search" "$out" "the search is incomplete"
+has "where none is required, it warns" "$out" "::warning title=The merged pull requests cannot be read::"
+has "and goes on" "$out" "exit 0"
+is "with an empty output, not the one it could read" "$(cat "$SCRATCH/output")" "pr="
+hasnt "and does not claim that there is no merged one" "$out" "no merged one"
+out=$(MERGED=required run find fakepkg 1.0.1)
+has "MERGED required fails all the same" "$out" "::error title=The merged pull requests cannot be read::"
+answer_fail "$(search owner/fakepkg)" "gh: API rate limit exceeded (HTTP 403)"
+out=$(run find fakepkg 1.0.1)
+has "a search over the rate limit warns as well" "$out" "failed: gh: API rate limit exceeded (HTTP 403)."
+has "and goes on, too" "$out" "exit 0"
+answer_fail "$(search owner/fakepkg)" ""
+answer "$(search owner/fakepkg)" '{"total_count": 1, "incomplete_results": true, "items": [{"number": 7}]}'
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+has "an incomplete search fails a real run" "$out" "the search is incomplete"
+answer "$(search owner/fakepkg)" '{"total_count": 2, "incomplete_results": false, "items": [{"number": 7}]}'
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+has "as does one that counts more than it lists" "$out" "the search is incomplete"
 found owner/fakepkg
 
 rm "$API/repos_owner_fakepkg_pulls_state_open_per_page_100.json"
@@ -379,6 +396,21 @@ has "someone else's comment with the marker does not count" "$out" "exit 0"
 out=$(run submitted 7 fakepkg 1.0.0)
 has "nor does another version" "$out" "exit 0"
 is "and nothing is written" "$(cat "$SCRATCH/writes")" ""
+answer "repos/owner/fakepkg/issues/9/comments?per_page=100" '[]'
+found owner/fakepkg 7
+out=$(run submitted 9 fakepkg 1.0.1)
+has "an attempt on a merged pull request does not refuse the version on a new one" "$out" "exit 0"
+has "but is named in a warning" "$out" \
+  "::warning title=Attempts on a merged pull request::fakepkg 1.0.1 has attempts recorded on a merged pull request (#7: https://github.example/comment/52), which #9 does not count"
+out=$(RESUBMIT=true run submitted 7 fakepkg 1.0.1)
+hasnt "the checklist pull request itself, merged, is not named again" "$out" "Attempts on a merged pull request"
+found owner/fakepkg 7 99
+out=$(run submitted 9 fakepkg 1.0.1)
+has "where merged ones cannot be read, it warns" "$out" "::warning title=Attempts on merged pull requests unknown::"
+has "and passes" "$out" "exit 0"
+out=$(run submitted 7 fakepkg 1.0.1)
+has "while an attempt on the checklist pull request still refuses" "$out" "::error title=fakepkg 1.0.1 was submitted before::"
+found owner/fakepkg
 out=$(run submitted 8 fakepkg 1.0.1)
 has "comments that cannot be read fail, with GitHub's error" "$out" "Reading the comments of #8 failed: gh: Not Found (HTTP 404)"
 has "under their own title" "$out" "::error title=The checklist pull request's comments cannot be read::"

@@ -178,11 +178,12 @@ Each step writes what it read, checked and did to the run's summary, with how to
   The author's access is read as it is at the run, not as it was at the merge.
   GitHub's search finds the merged ones without listing every closed pull request,
   and may take a few minutes to find one that was just merged or edited.
+  A search that fails stops a real submission, and is a warning where no checklist pull request is required.
   After a rejection:
   - A fix for the same version whose pull request is merged as well carries no marker, since two merged ones with it fail a real run:
     the first one keeps the marker and the attempts.
     While a pull request with the marker is open, only its own comments count,
-    so attempts recorded on a merged one are neither refused nor numbered.
+    so attempts recorded on a merged one are neither refused nor numbered, and the submission names them in a warning.
   - A raised version needs a pull request whose marker names that version:
     a new one, or the merged one with its marker edited.
 - **The dates**, set by the date commit before the checks, as described above: `Date:` in `DESCRIPTION` is required.
@@ -455,6 +456,10 @@ What a run does:
       On the fast path the empty checklist pull request then stays open until the bump lands.
     - For a checklist pull request that was merged before, it merges nothing and commits no bump:
       the comment hands over the development bump of the default branch, and the run stays green with a warning.
+      Where the default branch does not reach the released commit, the comment hands over its merge as well,
+      as when a later fix was submitted from another branch.
+      A squash or rebase merge looks the same, since it brings the content without the commit.
+      When GitHub's search for merged pull requests fails, the run stops before it tags, and the next one takes the draft up again.
 - For a published release whose checklist pull request is open, it requires the index to list the version or a later one,
   and warns and writes nothing otherwise, as for a release published by hand too early.
   It then takes the **check** step again, checks that the tag is on the release's target, and takes the **finish** step.

@@ -13,11 +13,14 @@
 #     Without an open one, a pull request merged into the default branch counts by the same rules, as for a package
 #     released from a fork, whose release pull request is merged before the submission; one closed unmerged never does.
 #     GitHub's search names the merged candidates, and each is read from the pull requests themselves.
-#     Writes `pr` to GITHUB_OUTPUT. None, or more than one, fails when REQUIRE is `true`, and warns otherwise.
+#     Writes `pr` to GITHUB_OUTPUT. None, or more than one, fails when REQUIRE is `true`, and warns otherwise,
+#     as does a search for the merged ones that fails or is incomplete.
 #   submitted <pr> <package> <version>
 #     Refuses a version that an earlier attempt comment records, whatever its commit or tarball,
 #     because an upload whose confirmation link was never followed does not show in CRAN's queue.
 #     RESUBMIT `true` lets it through with a warning; DRY_RUN `true` turns the refusal into a warning.
+#     Attempts recorded on another, merged pull request with the version's checklist marker are named in a warning, never refused:
+#     a resubmission may track its fix in a new pull request.
 #   status <pr> <key> <title>
 #     The workflow's one comment, found by `<!-- release-report: <key> -->` among github-actions[bot]'s comments,
 #     created or updated in place with the job results in RESULTS and the Markdown in DETAILS.
@@ -45,7 +48,8 @@
 #   GH_TOKEN, GH_REPO    a token with `pull-requests: write` (`read` for `find`), and the repository, owner/name
 #   GH                   the gh command, default `gh`; release-report-test.sh stubs it
 #   REQUIRE              `find`: `true` fails without exactly one checklist pull request
-#   MERGED               `find`: `false` takes an open pull request only, default `true`
+#   MERGED               `find`: `false` takes an open pull request only; `required` looks for merged ones, and fails
+#                        when that fails, even without REQUIRE; default `true`
 #   RESUBMIT, DRY_RUN    `submitted`: `true` lets a version submitted before through, or only warns about it
 #   RESULTS              `status`: one `<job>=<result>` per line, as `needs.<job>.result` gives it
 #   DETAILS              `status`: Markdown appended below the job results, may be empty
@@ -263,7 +267,7 @@ cmd_find() {
   # A merged pull request is looked for only without an open one that counts, and passes the same checks, on its author's access today:
   # its author can still edit its body, and may have lost the access since.
   # It must be merged into the default branch: one merged elsewhere, such as a fix into the release branch, does not carry the release.
-  local number assoc login type head first into perm state trusted='' others=''
+  local number assoc login type head first into perm state trusted='' others='' none="no open pull request"
   for state in open merged; do
     if [ "$state" = open ]; then
       found=$("$gh" api --paginate "repos/$repo/pulls?state=open&per_page=100" \
@@ -271,10 +275,18 @@ cmd_find() {
         fail "Checklist" "The open pull requests cannot be read" "Listing the open pull requests of $repo failed: $(head -n 1 "$errf")." -- \
           "Check that the calling job grants \`pull-requests: read\`, then dispatch the submission again."
     else
-      [ "${MERGED:-true}" = true ] || break
-      found=$(merged_candidates "$pkg" "$version" "$marker" "$row" 2>"$errf") ||
-        fail "Checklist" "The merged pull requests cannot be read" "Searching the merged pull requests of $repo failed: $(head -n 1 "$errf")." -- \
-          "Check that the calling job grants \`pull-requests: read\`, then dispatch the submission again."
+      [ "${MERGED:-true}" != false ] || break
+      none="no open pull request, and no merged one,"
+      found=$(merged_candidates "$pkg" "$version" "$marker" "$row" 2>"$errf") || {
+        if [ "${REQUIRE:-false}" = true ] || [ "${MERGED:-true}" = required ]; then
+          fail "Checklist" "The merged pull requests cannot be read" "Searching the merged pull requests of $repo failed: $(head -n 1 "$errf")." -- \
+            "Check that the calling job grants \`pull-requests: read\`, then dispatch the workflow again; the search's rate limit passes within a minute."
+        fi
+        # Where no checklist pull request is needed, a search that fails is no reason to stop; what it found so far does not count.
+        warn "The merged pull requests cannot be read" "Searching the merged pull requests of $repo failed: $(head -n 1 "$errf"). The run goes on without a checklist pull request."
+        found=''
+        none="no open pull request, and the merged ones cannot be read, so none is known"
+      }
     fi
     while IFS=$'\t' read -r number assoc login type head first into; do
       [ -n "$number" ] || continue
@@ -339,8 +351,7 @@ and is opened by someone with write access or by an App from a branch of $repo."
     output pr "$trusted"
     return 0
   fi
-  local what="no open pull request"
-  [ "${MERGED:-true}" != true ] || what+=", and no merged one,"
+  local what=$none
   [ "$n" -eq 0 ] || what="$n $state pull requests ($(printf '%s' "$trusted" | sed 's/^/#/' | paste -s -d ' ' -))"
   if [ "${REQUIRE:-false}" = true ]; then
     fail "Checklist" "No single checklist pull request" \
@@ -359,7 +370,7 @@ cmd_submitted() {
   [ $# -eq 3 ] || usage
   local pr=$1 pkg=$2 version=$3
   { [[ $pr =~ ^[0-9]+$ ]] && valid_package "$pkg" && valid_version "$version"; } || usage
-  local marker="<!-- cran-submission-attempt: $pkg $version -->" earlier errf
+  local marker="<!-- cran-submission-attempt: $pkg $version -->" earlier others number numbers errf
   errf=$(mktemp)
   # An upload whose confirmation link nobody followed does not show in CRAN's queue; the attempt comment does.
   # Any earlier attempt of the version counts, whatever its commit or tarball: a rebuilt tarball differs in its digest.
@@ -372,10 +383,31 @@ cmd_submitted() {
       "Reading the comments of #$pr failed: $err. Nothing was drafted or uploaded." -- \
       "Check that the calling job grants \`pull-requests: read\`, then dispatch the submission again."
   }
+  # A new checklist pull request for a resubmission hides the attempts of the merged one before it.
+  # They only warn, as does a failure to read them: the new pull request may be the way the fix is tracked.
+  # Only github-actions[bot] writes them, so who opened that pull request does not matter.
+  if others=$(
+    numbers=$(merged_candidates "$pkg" "$version" "<!-- release-checklist: $pkg $version -->" .number) || exit 1
+    for number in $numbers; do
+      [ "$number" != "$pr" ] || continue
+      "$gh" api --paginate "repos/$repo/issues/$number/comments?per_page=100" \
+        --jq ".[] | select(.user.login == \"$bot\" and (.body | startswith(\"$marker\"))) | \"#$number: \" + .html_url" || exit 1
+    done
+  ) 2>"$errf"; then
+    others=$(printf '%s\n' "$others" | paste -s -d ' ' -)
+    if [ -n "$others" ]; then
+      warn "Attempts on a merged pull request" \
+        "$pkg $version has attempts recorded on a merged pull request ($others), which #$pr does not count: check that CRAN is not still waiting for the confirmation of one."
+      summary "- **Attempts on a merged pull request:** $others; #$pr does not count them, and numbers its own from 1." ""
+    fi
+  else
+    warn "Attempts on merged pull requests unknown" \
+      "Looking for attempts of $pkg $version on merged pull requests failed: $(head -n 1 "$errf"). Only those on #$pr are checked."
+  fi
   rm -f "$errf"
   earlier=$(printf '%s\n' "$earlier" | paste -s -d ' ' -)
   if [ -z "$earlier" ]; then
-    summary "- No earlier attempt of $pkg $version." ""
+    summary "- No earlier attempt of $pkg $version on #$pr." ""
     return 0
   fi
   if [ "${RESUBMIT:-false}" = true ]; then

@@ -18,7 +18,8 @@
 #      the default branch or the open pull requests that cannot be read fail before any write.
 #   8. A published release whose checklist pull request is open is finished by the next run, after a kill
 #      between publishing and commenting or after a partial finish, and one whose pull request is closed is left alone.
-#   9. For a release pull request merged before the acceptance, it tags and publishes, and hands over the bump.
+#   9. For a release pull request merged before the acceptance, it tags and publishes, and hands over the bump,
+#      with the merge of the released commit where the default branch does not reach it.
 #  10. A four-component release such as 1.4.2.1 is tagged `v1.4.2.1` and bumped to 1.4.2.1.9000.
 #
 # Usage:
@@ -233,8 +234,26 @@ has "the run stays green" "$out" "exit 0"
 is "it tags, publishes and comments on it, and merges and bumps nothing" "$(order)" \
   "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/issues/12/comments"
 w=$(cat "$SCRATCH/writes")
-has "the comment says so" "$w" "#12 was merged before this run, so the workflow merges nothing and commits no bump"
+has "the comment says so" "$w" "#12 was merged before this run, and \`main\` reaches the released commit, so the workflow merges nothing and commits no bump"
 has "and hands over the bump" "$w" "git switch -c dev-bump-1.0.1 origin/main"
+hasnt "without a merge, as the default branch reaches the released commit" "$w" "git merge"
+# As when a later fix was submitted from another branch, and as after a squash merge.
+answer "$R/compare/$SHA...main" '{"status": "diverged"}'
+out=$(run)
+has "with a default branch that does not reach the released commit, the run stays green" "$out" "exit 0"
+is "and merges and bumps nothing either" "$(order)" \
+  "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/issues/12/comments"
+w=$(cat "$SCRATCH/writes")
+has "the comment says that the commit is missing" "$w" "the comparison does not show that \`main\` reaches the released commit"
+has "and that a squash merge looks the same" "$w" "or after a squash or rebase merge"
+has "and hands over its merge" "$w" "git merge $SHA"
+has "before the bump" "${w#*"git merge $SHA"}" "git commit -am 'Bump version to 1.0.1.9000'"
+answer "$R/compare/$SHA...main" '{"status": "ahead"}'
+answer_fail "$search" "gh: API rate limit exceeded (HTTP 403)"
+out=$(run)
+has "a search that fails stops the draft" "$out" "::error title=The checklist pull request cannot be found::"
+is "before anything is written, so that the next run finishes it" "$(cat "$SCRATCH/writes")" ""
+answer_fail "$search" ""
 answer "$search" '{"total_count": 0, "incomplete_results": false, "items": []}'
 out=$(run)
 has "without a checklist pull request at all, it warns" "$out" "::warning title=No checklist pull request::"
