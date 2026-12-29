@@ -18,7 +18,8 @@
 #      the default branch or the open pull requests that cannot be read fail before any write.
 #   8. A published release whose checklist pull request is open is finished by the next run, after a kill
 #      between publishing and commenting or after a partial finish, and one whose pull request is closed is left alone.
-#   9. A four-component release such as 1.4.2.1 is tagged `v1.4.2.1` and bumped to 1.4.2.1.9000.
+#   9. For a release pull request merged before the acceptance, it tags and publishes, and hands over the bump.
+#  10. A four-component release such as 1.4.2.1 is tagged `v1.4.2.1` and bumped to 1.4.2.1.9000.
 #
 # Usage:
 #   actions/release-status/release-status-test.sh
@@ -219,6 +220,28 @@ has "the bump is handed over as a pull request" "$(cat "$SCRATCH/writes")" "git 
 answer_fail "PATCH $R/git/refs/heads/main" ""
 answer "$R/pulls/12" '{"changed_files": 3, "head": {"ref": "release-1.0.1", "repo": {"full_name": "owner/fakepkg"}}, "base": {"ref": "main"}}'
 
+section "a release pull request merged before the acceptance"
+search='search/issues?q=repo:owner/fakepkg+is:pr+is:merged+in:body+%22release-checklist:+fakepkg+1.0.1%22&per_page=100'
+open_pulls=$(cat "$API/$(printf '%s' "$R/pulls?state=open&per_page=100" | tr '/?=&:,' '______').json")
+merged_pull="{\"number\": 12, \"author_association\": \"OWNER\", \"user\": {\"login\": \"maint\", \"type\": \"User\"}, \"body\": \"$MARK\", \"merged_at\": \"2026-01-02T03:04:05Z\", \"changed_files\": 3, \"head\": {\"ref\": \"release-1.0.1\", \"repo\": {\"full_name\": \"owner/fakepkg\"}}, \"base\": {\"ref\": \"main\", \"repo\": {\"default_branch\": \"main\"}}}"
+release_pull=$(cat "$API/$(printf '%s' "$R/pulls/12" | tr '/' '_').json")
+answer "$R/pulls?state=open&per_page=100" '[]'
+answer "$search" '{"total_count": 1, "incomplete_results": false, "items": [{"number": 12}]}'
+answer "$R/pulls/12" "$merged_pull"
+out=$(run)
+has "the run stays green" "$out" "exit 0"
+is "it tags, publishes and comments on it, and merges and bumps nothing" "$(order)" \
+  "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/issues/12/comments"
+w=$(cat "$SCRATCH/writes")
+has "the comment says so" "$w" "#12 was merged before this run, so the workflow merges nothing and commits no bump"
+has "and hands over the bump" "$w" "git switch -c dev-bump-1.0.1 origin/main"
+answer "$search" '{"total_count": 0, "incomplete_results": false, "items": []}'
+out=$(run)
+has "without a checklist pull request at all, it warns" "$out" "::warning title=No checklist pull request::"
+is "after tagging and publishing" "$(order)" "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7"
+answer "$R/pulls?state=open&per_page=100" "$open_pulls"
+answer "$R/pulls/12" "$release_pull"
+
 section "tags"
 answer "$R/git/matching-refs/tags/v1.0.1" '[{"ref": "refs/tags/v1.0.1"}]'
 answer "$R/commits/refs/tags/v1.0.1" "{\"sha\": \"$SHA\"}"
@@ -387,6 +410,17 @@ answer "$R/pulls?state=open&per_page=100" '[]'
 out=$(run)
 has "is done" "$out" "nothing to do"
 is "it writes nothing" "$(cat "$SCRATCH/writes")" ""
+
+section "a published release whose checklist pull request is merged, and a stray open one"
+answer "$R/pulls?state=open&per_page=100" "[{\"number\": 13, \"author_association\": \"NONE\", \"user\": {\"login\": \"outsider\", \"type\": \"User\"}, \"head\": {\"repo\": null}, \"body\": \"$MARK\"}]"
+answer "$R/pulls/12" "$merged_pull"
+answer "$search" '{"total_count": 1, "incomplete_results": false, "items": [{"number": 12}]}'
+: >"$SCRATCH/gh.log"
+out=$(run)
+has "the stray one does not reopen the release" "$out" "none counts as its checklist pull request; nothing to finish"
+is "and nothing is written on the merged one" "$(cat "$SCRATCH/writes")" ""
+hasnt "which is not looked for" "$(cat "$SCRATCH/gh.log")" "search/issues"
+answer "$R/pulls/12" "$release_pull"
 
 section "a handed-over release does not block the next one"
 answer "$R/commits/refs/tags/v1.0.1" "{\"sha\": \"$SHA\"}"

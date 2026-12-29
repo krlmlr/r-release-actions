@@ -32,6 +32,8 @@
 #                   and closes the empty checklist pull request.
 #                   A write it cannot make, such as a merge that conflicts, as a hotfix's does, or a protected branch,
 #                   is handed over: the comment says what is left, with the commands, and the run stays green.
+#                   One that was merged before, as for a package released from a fork: nothing is merged,
+#                   and the development bump of the default branch is handed over.
 #                   Without a checklist pull request, the run warns and leaves step 4 to the maintainer.
 #     A published release with an open checklist pull request whose version P3M lists takes step 1,
 #     then step 4, once its tag is found on its target; one that P3M does not list yet warns, and nothing is written.
@@ -253,12 +255,12 @@ news_section() { # <NEWS.md> <package> <version>
 }
 
 # Prints the checklist pull request of a release, as the submission finds it, or nothing when there is not exactly one.
-# Fails when the pull requests cannot be read.
-checklist_pr() { # <package> <version>
+# <merged> `false` takes an open one only. Fails when the pull requests cannot be read.
+checklist_pr() { # <package> <version> [<merged>]
   local out log rc=0
   out=$(mktemp "$work/find.XXXXXX")
   log=$(mktemp "$work/find.XXXXXX")
-  REQUIRE=false GITHUB_OUTPUT=$out GITHUB_STEP_SUMMARY='' "$here/../release-report/release-report.sh" find "$1" "$2" \
+  REQUIRE=false MERGED=${3:-true} GITHUB_OUTPUT=$out GITHUB_STEP_SUMMARY='' "$here/../release-report/release-report.sh" find "$1" "$2" \
     >"$log" 2>&1 || rc=$?
   cat "$log" >&2
   if [ "$rc" -ne 0 ]; then
@@ -380,8 +382,8 @@ stop() { # <pr> <title> <message> [<excerpt>] -- <advice>... ; the comment line 
 # --- step 4: finish ---------------------------------------------------------
 
 finish() { # <package> <version> <target> <pr>
-  local pkg=$1 version=$2 target=$3 pr=$4 info changed head hrepo hbase merged
-  local qdef qhead qrepo qbranch
+  local pkg=$1 version=$2 target=$3 pr=$4 info changed head hrepo hbase before merged
+  local qdef qhead qrepo qbranch bump_commands
   qdef=$(printf '%q' "$default_branch")
   qrepo=$(printf '%q' "$repo")
   if [ -z "$pr" ]; then
@@ -394,13 +396,30 @@ finish() { # <package> <version> <target> <pr>
     return 0
   fi
   if ! info=$("$gh" api "repos/$repo/pulls/$pr" \
-    --jq '[.changed_files, .head.ref, (.head.repo.full_name // "-"), .base.ref] | @tsv' 2>"$work/gh.err"); then
+    --jq '[.changed_files, .head.ref, (.head.repo.full_name // "-"), .base.ref, (.merged_at != null)] | @tsv' 2>"$work/gh.err"); then
     failure "$title" "The checklist pull request cannot be read" "Reading #$pr failed: $(first_err)." "$work/gh.err" -- \
-      "Dispatch the workflow again: the release is tagged and published, and the next run finishes it while #$pr is open."
+      "Dispatch the workflow again: the release is tagged and published, and the next run finishes it while #$pr is open." \
+      "If #$pr is merged already, only the development bump of \`$default_branch\` is left to do."
     return 1
   fi
-  IFS=$'\t' read -r changed head hrepo hbase <<<"$info"
+  IFS=$'\t' read -r changed head hrepo hbase before <<<"$info"
   qhead=$(printf '%q' "$head")
+  qbranch=$(printf '%q' "dev-bump-$version")
+  bump_commands="git fetch origin
+git switch -c $qbranch origin/$qdef
+curl -fsSL $bump_url | bash -s -- . $qrepo $qdef
+git commit -am 'Bump version to $version.9000'
+git push origin $qbranch"
+
+  if [ "$before" = true ]; then
+    # Merged before CRAN accepted the release: the default branch may have moved on, so its bump is the maintainer's.
+    val "path" "#$pr is merged already"
+    endgroup
+    handover "#$pr was merged before this run, so the workflow merges nothing and commits no bump: unless \`$default_branch\` carries a development version already, land the development bump there through a pull request." \
+      "$bump_commands"
+    report "$pr" "⚠️"
+    return 0
+  fi
 
   if [ "$changed" = 0 ]; then
     # The fast path: the release was made from the default branch.
@@ -411,15 +430,10 @@ finish() { # <package> <version> <target> <pr>
       report "$pr" "⚠️"
       return 0
     fi
-    qbranch=$(printf '%q' "dev-bump-$version")
     if ! commit_bump "$default_branch" "$pkg" "$version"; then
       endgroup
       handover "the development bump could not be committed to \`$default_branch\` ($(first_err)), as where the branch is protected. Land it through a pull request, then close #$pr, which stays open until then." \
-        "git fetch origin
-git switch -c $qbranch origin/$qdef
-curl -fsSL $bump_url | bash -s -- . $qrepo $qdef
-git commit -am 'Bump version to $version.9000'
-git push origin $qbranch"
+        "$bump_commands"
       report "$pr" "⚠️"
       return 0
     fi
@@ -620,7 +634,8 @@ resume() { # <tag> <package> <version> <target> <url>
   fi
   [ "$rc" -eq 0 ] || return 0
   summary "### $title" "" "- Release: [$title]($url), published, with its checklist pull request still open." "- P3M lists $pkg $served." ""
-  if ! pr=$(checklist_pr "$pkg" "$version"); then
+  # Only an open one marks the release as unfinished; one merged before was finished, or handed over, by an earlier run.
+  if ! pr=$(checklist_pr "$pkg" "$version" false); then
     failure "$title" "The checklist pull request cannot be found" "Reading the open pull requests failed: $(first_err)." "$work/gh.err" -- \
       "Dispatch the workflow again; the next scheduled run tries again in any case."
     return 1
@@ -665,7 +680,7 @@ process() { # <tag> <package> <version> <target> <url> <id>
   summary "### $title" "" "- Draft release: [$title]($url), tag name \`$tag\`" "- P3M lists $pkg $served." ""
 
   if ! pr=$(checklist_pr "$pkg" "$version"); then
-    failure "$title" "The checklist pull request cannot be found" "Reading the open pull requests failed: $(first_err); nothing was written." "$work/gh.err" -- \
+    failure "$title" "The checklist pull request cannot be found" "Reading the pull requests failed: $(first_err); nothing was written." "$work/gh.err" -- \
       "Dispatch the workflow again; the next scheduled run tries again in any case."
     return 1
   fi

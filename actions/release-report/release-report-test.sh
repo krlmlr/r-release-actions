@@ -6,6 +6,7 @@
 #   1. `find` takes the open pull request carrying the version's marker by an App's bot from a branch of the repository,
 #      or by a person with write access, falling back to an owner, member or collaborator;
 #      it ignores one by anyone else, or by a bot from a fork, with a warning, and fails without exactly one when required.
+#      Without an open one, one merged into the default branch counts by the same rules, and one closed unmerged never does.
 #   2. `status` posts the workflow's comment, then updates it; a comment with the marker by someone else is left alone;
 #      the overall result is failure when any job failed; a comment that cannot be written fails with GitHub's error.
 #      `builders` does the same for the builder uploads' comment, with each upload and macbuilder's result;
@@ -50,6 +51,21 @@ comment() { # <id> <login> <body>
 }
 PULLS="repos/owner/fakepkg/pulls?state=open&per_page=100"
 MARK='<!-- release-checklist: fakepkg 1.0.1 -->'
+# The search for merged pull requests of a repository that name the version's marker.
+search() { printf 'search/issues?q=repo:%s+is:pr+is:merged+in:body+%%22release-checklist:+fakepkg+1.0.1%%22&per_page=100' "$1"; }
+found() { # <repository> <number>...
+  local repo=$1 items
+  shift
+  items=$(printf '{"number": %s},' "$@")
+  [ $# -gt 0 ] || items=''
+  answer "$(search "$repo")" "{\"total_count\": $#, \"incomplete_results\": false, \"items\": [${items%,}]}"
+}
+# A pull request as merged, or as closed unmerged with an empty <merged at>, in a repository whose default branch is `main`.
+closed() { # <pull> [<merged at>] [<base branch>]
+  jq --arg at "${2-2026-01-02T03:04:05Z}" --arg base "${3:-main}" \
+    '.merged_at = (if $at == "" then null else $at end) | .base = {ref: $base, repo: {default_branch: "main"}}' <<<"$1"
+}
+found owner/fakepkg
 
 section "find"
 answer "repos/owner/fakepkg/collaborators/maint/permission" '{"permission": "write"}'
@@ -123,6 +139,80 @@ answer "$PULLS" "[$(pull 7 NONE maint "$MARK"), $(pull 9 NONE other "$MARK")]"
 out=$(REQUIRE=true run find fakepkg 1.0.1)
 has "two fail when required" "$out" "2 open pull requests (#7 #9)"
 is "and nothing is written" "$(cat "$SCRATCH/writes")" ""
+
+section "find: a merged checklist pull request"
+# As when a package released from a fork merges its release pull request before the submission.
+answer "repos/owner/fakepkg/pulls/7" "$(closed "$(pull 7 NONE maint "$MARK\n\nChecklist")")"
+answer "$PULLS" '[]'
+found owner/fakepkg 7
+: >"$SCRATCH/gh.log"
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+has "without an open one, a merged one is found on a real run" "$out" "exit 0"
+is "as the checklist pull request" "$(cat "$SCRATCH/output")" "pr=7"
+hasnt "without listing the closed ones" "$(cat "$SCRATCH/gh.log")" "state=closed"
+out=$(MERGED=false REQUIRE=true run find fakepkg 1.0.1)
+has "MERGED false takes an open one only" "$out" "::error title=No single checklist pull request::There is no open pull request by"
+answer "$PULLS" "[$(pull 9 NONE other "$MARK")]"
+: >"$SCRATCH/gh.log"
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+is "an open one keeps precedence" "$(cat "$SCRATCH/output")" "pr=9"
+hasnt "and nothing is searched" "$(cat "$SCRATCH/gh.log")" "search/issues"
+answer "$PULLS" "[$(pull 4 NONE stranger "$MARK"), $(pull 5 NONE maint "Notes\n$MARK")]"
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+is "but not one that does not count" "$(cat "$SCRATCH/output")" "pr=7"
+has "which is named in the warning" "$out" "Ignored #4 by stranger (read access) #5 by maint (the marker is not the body's first line)"
+answer "$PULLS" "[$(pull 9 NONE other "$MARK"), $(pull 10 NONE maint "$MARK")]"
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+has "two open ones fail, whatever is merged" "$out" "2 open pull requests (#9 #10)"
+answer "$PULLS" '[]'
+answer "repos/owner/fakepkg/pulls/8" "$(closed "$(pull 8 NONE maint "$MARK")" '')"
+found owner/fakepkg 8
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+has "one closed without merging does not count" "$out" "::error title=No single checklist pull request::There is no open pull request, and no merged one,"
+answer "repos/owner/fakepkg/pulls/9" "$(closed "$(pull 9 NONE other "$MARK")")"
+found owner/fakepkg 7 9
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+has "two merged ones fail a real run" "$out" "::error title=No single checklist pull request::There is 2 merged pull requests (#7 #9)"
+out=$(run find fakepkg 1.0.1)
+has "and warn otherwise" "$out" "::warning title=No single checklist pull request::"
+is "with an empty output" "$(cat "$SCRATCH/output")" "pr="
+answer "repos/owner/fakepkg/pulls/4" "$(closed "$(pull 4 CONTRIBUTOR stranger "$MARK")")"
+answer "repos/owner/fakepkg/pulls/2" "$(closed "$(pull 2 CONTRIBUTOR outsider "$MARK")")"
+answer "repos/owner/fakepkg/pulls/3" "$(closed "$(pull 3 NONE 'some-app[bot]' "$MARK" Bot someone/fakepkg)")"
+answer "repos/owner/fakepkg/pulls/14" "$(closed "$(pull 14 NONE 'dependabot[bot]' "$MARK" Bot)")"
+answer "repos/owner/fakepkg/pulls/15" "$(closed "$(pull 15 NONE maint "Release\n$MARK")")"
+answer "repos/owner/fakepkg/pulls/16" "$(closed "$(pull 16 NONE maint "$MARK")" 2026-01-02T03:04:05Z release-1.0.1)"
+answer "repos/owner/fakepkg/pulls/17" "$(closed "$(pull 17 NONE maint '<!-- release-checklist: fakepkg 1.0.1.1 -->')")"
+found owner/fakepkg 2 3 4 14 15 16 17
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+has "merged ones that do not count fail a real run" "$out" "There is no open pull request, and no merged one,"
+has "an outsider's is ignored" "$out" "#2 by outsider (CONTRIBUTOR, access unreadable)"
+has "as is a bot's from a fork" "$out" "#3 by some-app[bot] (a bot, from someone/fakepkg)"
+has "one by someone without write access" "$out" "#4 by stranger (read access)"
+has "a dependency update" "$out" "#14 by dependabot[bot] (a dependency update)"
+has "one with the marker further down" "$out" "#15 by maint (the marker is not the body's first line)"
+has "and one merged into another branch" "$out" "#16 by maint (merged into release-1.0.1, not the default branch)"
+hasnt "another version's is not named" "$out" "#17"
+found owner/fakepkg 2 3 4 7 14 15 16 17
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+is "and none of them blocks the one that counts" "$(cat "$SCRATCH/output")" "pr=7"
+answer "repos/owner/fakepkg/pulls/5" "$(closed "$(pull 5 MEMBER member "$MARK")")"
+found owner/fakepkg 5
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+has "a merged one by a member whose access cannot be read fails a real run" "$out" \
+  "Reading the access of member (MEMBER), who opened #5, failed: gh: Not Found (HTTP 404)."
+answer "repos/owner/fakepkg/pulls/11" "$(closed "$(pull 11 NONE 'release-app[bot]' "$MARK" Bot)")"
+found owner/fakepkg 11
+out=$(REQUIRE=true run find fakepkg 1.0.1)
+is "a merged one by an App from a branch of the repository counts" "$(cat "$SCRATCH/output")" "pr=11"
+found owner/fakepkg 7 99
+out=$(run find fakepkg 1.0.1)
+has "a merged pull request that cannot be read fails with GitHub's error" "$out" \
+  "::error title=The merged pull requests cannot be read::Searching the merged pull requests of owner/fakepkg failed: gh: Not Found (HTTP 404)."
+answer "$(search owner/fakepkg)" '{"total_count": 1, "incomplete_results": true, "items": [{"number": 7}]}'
+out=$(run find fakepkg 1.0.1)
+has "as does an incomplete search" "$out" "the search is incomplete"
+found owner/fakepkg
 
 rm "$API/repos_owner_fakepkg_pulls_state_open_per_page_100.json"
 out=$(run find fakepkg 1.0.1)
@@ -339,7 +429,7 @@ out=$(PATH="$SCRATCH/failgit:$PATH" bash -c '. "$1"; echo "still open after $?"'
 has "pasted into a shell, a failing command stops the commands" "$out" "git: refused"
 has "and leaves that shell running" "$out" "still open after 1"
 succeeds "the block is valid shell" bash -n "$SCRATCH/sync.sh"
-sed -n '/^prs=/,/^fi$/p' "$SUMMARY" >"$SCRATCH/lookup.sh"
+sed -n '/^prs=/,/^gh pr comment/p' "$SUMMARY" | sed '$d' >"$SCRATCH/lookup.sh"
 # shellcheck disable=SC2016  # expanded by the printed script
 echo 'echo "pr=$prs"' >>"$SCRATCH/lookup.sh"
 UPULLS="repos/upowner/fakepkg/pulls?state=open&per_page=100"
@@ -352,6 +442,19 @@ out=$(lookup)
 is "the printed lookup takes the parent's one checklist pull request, filtered as find filters, past bodiless ones" "$out" "pr=21
 exit 0"
 answer "$UPULLS" "[$(pull 22 NONE upmaint "Notes\n$MARK" User upowner/fakepkg)]"
+answer "repos/upowner/fakepkg/pulls/31" "$(closed "$(pull 31 MEMBER upmaint "$MARK" User upowner/fakepkg)")"
+answer "repos/upowner/fakepkg/pulls/32" "$(closed "$(pull 32 NONE outsider "$MARK" User other/fakepkg)")"
+answer "repos/upowner/fakepkg/pulls/33" "$(closed "$(pull 33 MEMBER upmaint "$MARK" User upowner/fakepkg)" 2026-01-02T03:04:05Z dev)"
+answer "repos/upowner/fakepkg/pulls/34" "$(closed "$(pull 34 MEMBER upmaint "$MARK" User upowner/fakepkg)" '')"
+found upowner/fakepkg 31 32 33 34
+out=$(lookup)
+is "without an open one, the one merged into the parent's default branch" "$out" "pr=31
+exit 0"
+found upowner/fakepkg 99 31
+out=$(lookup)
+has "a merged one that cannot be read stops the commands" "$out" "exit 1"
+hasnt "before they choose one" "$out" "pr="
+found upowner/fakepkg
 out=$(lookup)
 has "and fails without one" "$out" "Expected one checklist pull request in upowner/fakepkg, found: none"
 has "with an error" "$out" "exit 1"

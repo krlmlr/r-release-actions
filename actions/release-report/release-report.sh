@@ -10,6 +10,9 @@
 #     or, where the token cannot read that, an owner, member or collaborator.
 #     One carrying the marker elsewhere in its body, by a dependency updater, by a bot from a fork,
 #     or by anyone else is named in a warning and ignored.
+#     Without an open one, a pull request merged into the default branch counts by the same rules, as for a package
+#     released from a fork, whose release pull request is merged before the submission; one closed unmerged never does.
+#     GitHub's search names the merged candidates, and each is read from the pull requests themselves.
 #     Writes `pr` to GITHUB_OUTPUT. None, or more than one, fails when REQUIRE is `true`, and warns otherwise.
 #   submitted <pr> <package> <version>
 #     Refuses a version that an earlier attempt comment records, whatever its commit or tarball,
@@ -42,6 +45,7 @@
 #   GH_TOKEN, GH_REPO    a token with `pull-requests: write` (`read` for `find`), and the repository, owner/name
 #   GH                   the gh command, default `gh`; release-report-test.sh stubs it
 #   REQUIRE              `find`: `true` fails without exactly one checklist pull request
+#   MERGED               `find`: `false` takes an open pull request only, default `true`
 #   RESUBMIT, DRY_RUN    `submitted`: `true` lets a version submitted before through, or only warns about it
 #   RESULTS              `status`: one `<job>=<result>` per line, as `needs.<job>.result` gives it
 #   DETAILS              `status`: Markdown appended below the job results, may be empty
@@ -69,6 +73,15 @@ set -euo pipefail
 # The first line of a pull request's body, without a byte order mark and surrounding whitespace, as a jq filter;
 # an empty or missing body has an empty first line, as `"" | split("\n")` is empty.
 first_line_jq='((.body // "") | split("\n")[0] // "") | sub("^[\\s\ufeff]+"; "") | sub("\\s+$"; "")'
+
+# The search for the merged pull requests of a repository whose body names the version's marker, as an API path.
+# The search ignores punctuation, so its answer only names candidates, and a pull request merged or edited
+# a moment ago may be missing from it.
+merged_search() { # <repo> <package> <version>
+  printf 'search/issues?q=repo:%s+is:pr+is:merged+in:body+%%22release-checklist:+%s+%s%%22&per_page=100' "$1" "$2" "$3"
+}
+# The numbers in the search's answer, as a jq filter that fails when the answer leaves some out.
+merged_numbers_jq='if .incomplete_results or .total_count > (.items | length) then error("the search is incomplete") else .items[].number end'
 
 usage() {
   sed -n '3,/^$/p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -212,6 +225,16 @@ cmd_builders() {
   upsert_comment "$pr" "$marker" "$body" "the builders' comment" "the uploads stand"
 }
 
+# One line per pull request merged with <marker> in its body, each as <row filter> prints it.
+merged_candidates() { # <package> <version> <marker> <row filter>
+  local numbers number
+  numbers=$("$gh" api "$(merged_search "$repo" "$1" "$2")" --jq "$merged_numbers_jq") || return 1
+  for number in $numbers; do
+    "$gh" api "repos/$repo/pulls/$number" \
+      --jq "select(.merged_at and ((.body // \"\") | contains(\"$3\"))) | $4" || return 1
+  done
+}
+
 cmd_find() {
   [ $# -eq 2 ] || usage
   local pkg=$1 version=$2
@@ -220,12 +243,9 @@ cmd_find() {
   errf=$(mktemp)
   # shellcheck disable=SC2064  # expand now
   trap "rm -f '$errf'" EXIT
-  found=$("$gh" api --paginate "repos/$repo/pulls?state=open&per_page=100" \
-    --jq ".[] | select((.body // \"\") | contains(\"$marker\"))
-      | [.number, .author_association, .user.login, .user.type, (.head.repo.full_name // \"-\"), (($first_line_jq) == \"$marker\")]
-      | @tsv" 2>"$errf") ||
-    fail "Checklist" "The open pull requests cannot be read" "Listing the open pull requests of $repo failed: $(head -n 1 "$errf")." -- \
-      "Check that the calling job grants \`pull-requests: read\`, then dispatch the submission again."
+  # A merged pull request also carries the branch it was merged into where that is not the default branch.
+  local row="[.number, .author_association, .user.login, .user.type, (.head.repo.full_name // \"-\"), (($first_line_jq) == \"$marker\"),
+    (if .merged_at and .base.ref != .base.repo.default_branch then .base.ref else \"-\" end)] | @tsv"
   # The marker counts only as the body's first line: a body that quotes text from elsewhere, such as release notes,
   # must not make a pull request the checklist.
   # A bot account (type `Bot`, login `<app>[bot]`) has no collaborator permission to read. Its pull request counts
@@ -240,54 +260,75 @@ cmd_find() {
   # anyone but an owner, member or collaborator is ignored with a warning, as a stray marker must not block a release;
   # an owner, member or collaborator whose access cannot be verified fails a real run with GitHub's error,
   # and a dry run warns and accepts them.
-  local number assoc login type head first perm trusted='' others=''
-  while IFS=$'\t' read -r number assoc login type head first; do
-    [ -n "$number" ] || continue
-    if [ "$first" != true ]; then
-      others+="#$number by $login (the marker is not the body's first line) "
-      continue
-    fi
-    case "$login" in
-      'dependabot[bot]' | 'renovate[bot]')
-        others+="#$number by $login (a dependency update) "
-        continue
-        ;;
-    esac
-    if [ "$type" = Bot ] && [[ $login =~ ^[A-Za-z0-9-]+\[bot\]$ ]]; then
-      if [ "$head" = "$repo" ]; then
-        trusted+="$number"$'\n'
-      else
-        others+="#$number by $login (a bot, from $head) "
-      fi
-      continue
-    fi
-    if [[ $login =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]]; then
-      perm=$("$gh" api "repos/$repo/collaborators/$login/permission" --jq .permission 2>"$errf") || perm=''
+  # A merged pull request is looked for only without an open one that counts, and passes the same checks, on its author's access today:
+  # its author can still edit its body, and may have lost the access since.
+  # It must be merged into the default branch: one merged elsewhere, such as a fix into the release branch, does not carry the release.
+  local number assoc login type head first into perm state trusted='' others=''
+  for state in open merged; do
+    if [ "$state" = open ]; then
+      found=$("$gh" api --paginate "repos/$repo/pulls?state=open&per_page=100" \
+        --jq ".[] | select((.body // \"\") | contains(\"$marker\")) | $row" 2>"$errf") ||
+        fail "Checklist" "The open pull requests cannot be read" "Listing the open pull requests of $repo failed: $(head -n 1 "$errf")." -- \
+          "Check that the calling job grants \`pull-requests: read\`, then dispatch the submission again."
     else
-      perm=''
-      echo "the login is not a GitHub login" >"$errf"
+      [ "${MERGED:-true}" = true ] || break
+      found=$(merged_candidates "$pkg" "$version" "$marker" "$row" 2>"$errf") ||
+        fail "Checklist" "The merged pull requests cannot be read" "Searching the merged pull requests of $repo failed: $(head -n 1 "$errf")." -- \
+          "Check that the calling job grants \`pull-requests: read\`, then dispatch the submission again."
     fi
-    if [ -n "$perm" ]; then
-      case "$perm" in
-        admin | write) trusted+="$number"$'\n' ;;
-        *) others+="#$number by $login ($perm access) " ;;
+    while IFS=$'\t' read -r number assoc login type head first into; do
+      [ -n "$number" ] || continue
+      if [ "$first" != true ]; then
+        others+="#$number by $login (the marker is not the body's first line) "
+        continue
+      fi
+      if [ "$into" != - ]; then
+        others+="#$number by $login (merged into $into, not the default branch) "
+        continue
+      fi
+      case "$login" in
+        'dependabot[bot]' | 'renovate[bot]')
+          others+="#$number by $login (a dependency update) "
+          continue
+          ;;
       esac
-      continue
-    fi
-    case "$assoc" in
-      OWNER | MEMBER | COLLABORATOR)
-        [ "${REQUIRE:-false}" != true ] ||
-          fail "Checklist" "The access of the checklist pull request's author cannot be read" \
-            "Reading the access of $login ($assoc), who opened #$number, failed: $(head -n 1 "$errf"). Nothing was drafted or uploaded." -- \
-            "Check that the calling job's token can read \`repos/$repo/collaborators/$login/permission\`, then dispatch the submission again."
-        warn "Permission unknown" \
-          "The access of $login, who opened #$number, cannot be read ($(head -n 1 "$errf")); as $assoc they are accepted on a dry run, and a real run fails."
-        trusted+="$number"$'\n'
-        ;;
-      *) others+="#$number by $login ($assoc, access unreadable) " ;;
-    esac
-  done <<<"$found"
-  trusted=${trusted%$'\n'}
+      if [ "$type" = Bot ] && [[ $login =~ ^[A-Za-z0-9-]+\[bot\]$ ]]; then
+        if [ "$head" = "$repo" ]; then
+          trusted+="$number"$'\n'
+        else
+          others+="#$number by $login (a bot, from $head) "
+        fi
+        continue
+      fi
+      if [[ $login =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]]; then
+        perm=$("$gh" api "repos/$repo/collaborators/$login/permission" --jq .permission 2>"$errf") || perm=''
+      else
+        perm=''
+        echo "the login is not a GitHub login" >"$errf"
+      fi
+      if [ -n "$perm" ]; then
+        case "$perm" in
+          admin | write) trusted+="$number"$'\n' ;;
+          *) others+="#$number by $login ($perm access) " ;;
+        esac
+        continue
+      fi
+      case "$assoc" in
+        OWNER | MEMBER | COLLABORATOR)
+          [ "${REQUIRE:-false}" != true ] ||
+            fail "Checklist" "The access of the checklist pull request's author cannot be read" \
+              "Reading the access of $login ($assoc), who opened #$number, failed: $(head -n 1 "$errf"). Nothing was drafted or uploaded." -- \
+              "Check that the calling job's token can read \`repos/$repo/collaborators/$login/permission\`, then dispatch the submission again."
+          warn "Permission unknown" \
+            "The access of $login, who opened #$number, cannot be read ($(head -n 1 "$errf")); as $assoc they are accepted on a dry run, and a real run fails."
+          trusted+="$number"$'\n'
+          ;;
+        *) others+="#$number by $login ($assoc, access unreadable) " ;;
+      esac
+    done <<<"$found"
+    trusted=${trusted%$'\n'}
+    [ -z "$trusted" ] || break
+  done
   [ -z "$others" ] ||
     warn "Checklist pull request ignored" "Ignored ${others}: the checklist pull request starts its body with the marker \
 and is opened by someone with write access or by an App from a branch of $repo."
@@ -299,11 +340,15 @@ and is opened by someone with write access or by an App from a branch of $repo."
     return 0
   fi
   local what="no open pull request"
-  [ "$n" -eq 0 ] || what="$n open pull requests ($(printf '%s' "$trusted" | sed 's/^/#/' | paste -s -d ' ' -))"
+  [ "${MERGED:-true}" != true ] || what+=", and no merged one,"
+  [ "$n" -eq 0 ] || what="$n $state pull requests ($(printf '%s' "$trusted" | sed 's/^/#/' | paste -s -d ' ' -))"
   if [ "${REQUIRE:-false}" = true ]; then
     fail "Checklist" "No single checklist pull request" \
       "There is $what by someone with write access or an App whose body starts with \`$marker\`; the submission records each attempt there. Nothing was drafted or uploaded." -- \
-      "Start the body of the release's checklist pull request, and only of that one, with the line \`$marker\`, then dispatch the submission again."
+      "Start the body of the release's checklist pull request, and only of that one, with the line \`$marker\`, then dispatch the submission again." \
+      "It counts while it is open, or once it is merged into the default branch, not when it was closed without merging." \
+      "Where several were merged, keep the marker on the one that records the attempts, and take it out of the others." \
+      "GitHub's search may take a few minutes to find a pull request that was just merged or edited."
   fi
   warn "No single checklist pull request" "There is $what whose body starts with $marker; a real run fails."
   summary "- Checklist pull request: $what starts with \`$marker\`; a real run fails." ""
@@ -456,8 +501,7 @@ cmd_sync() {
   # The parent's checklist pull request, chosen as `find` chooses one, except that a person's access is not read:
   # a bot's from a branch of the parent, or an owner's, member's or collaborator's.
   local select_pr
-  select_pr=".[]
-  | select(($first_line_jq) == \"$checklist\")
+  select_pr="select(($first_line_jq) == \"$checklist\")
   | select(.user.login != \"dependabot[bot]\" and .user.login != \"renovate[bot]\")
   | select(if .user.type == \"Bot\" then .head.repo.full_name == \"$parent\"
       else .author_association == \"OWNER\" or .author_association == \"MEMBER\" or .author_association == \"COLLABORATOR\" end)
@@ -483,7 +527,14 @@ else
     --notes-file cran-sync/notes.md cran-sync/$tarball
 fi
 # The parent's checklist pull request, pointed at the attempts recorded in the fork; exactly one must match.
-prs=\$(gh api --paginate 'repos/$parent/pulls?state=open&per_page=100' --jq '$select_pr')
+prs=\$(gh api --paginate 'repos/$parent/pulls?state=open&per_page=100' --jq '.[] | $select_pr')
+# Without an open one, one merged into the default branch counts.
+if [ -z "\$prs" ]; then
+  merged=\$(gh api '$(merged_search "$parent" "$pkg" "$version")' --jq '$merged_numbers_jq')
+  prs=\$(for n in \$merged; do
+    gh api "repos/$parent/pulls/\$n" --jq 'select(.merged_at and .base.ref == .base.repo.default_branch) | $select_pr' || exit 1
+  done)
+fi
 if [ "\$(printf '%s\\n' "\$prs" | awk 'NF { n++ } END { print n + 0 }')" -ne 1 ]; then
   echo "Expected one checklist pull request in $parent, found: \$(paste -s -d ' ' - <<<"\${prs:-none}")" >&2
   exit 1

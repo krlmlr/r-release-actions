@@ -100,13 +100,16 @@ What a run does, job by job:
 
 A fork submits like any repository, from its own branch, check run and checklist pull request:
 the commit must head the dispatched branch of the fork, the tarball come from a push or dispatch run in the fork,
-and the checklist pull request be open in the fork, where the draft release and the attempt comments are written too.
+and the checklist pull request be in the fork, where the draft release and the attempt comments are written too.
+It may be merged into the fork's default branch before the submission,
+as when the parent is to carry the release and deploy its site first;
+the submission then finds it merged, and comments on it all the same.
 Nothing is written to the parent repository, the one the fork's repository page names as its source.
 Instead, the run ends with a block of commands that bring the parent in line by hand,
 in the log of the last job (**report**, or **upload** on a dry run) and in its summary:
 push the submitted commit to the branch of the same name in the parent, which fails rather than overwrite it;
 copy the draft release with its notes and tarball to the parent, or update the parent's draft of the version;
-and comment on the parent's checklist pull request with a link to the fork's attempts.
+and comment on the parent's checklist pull request, open or merged into its default branch, with a link to the fork's attempts.
 The commands are printed, not run: someone with push access to the parent runs them from a clone of it
 in which the remote `upstream` is the parent and `origin` the fork, after a real run.
 A run outside a fork prints no such block.
@@ -142,7 +145,7 @@ Each step writes what it read, checked and did to the run's summary, with how to
   An artifact expires after at most 90 days, which the draft's asset outlives.
   The standard check workflow runs on a push only to `main` or `master`,
   so on a release branch someone dispatches the check workflow on the branch before dispatching the submission.
-- **The checklist pull request.** One open pull request tracks the release:
+- **The checklist pull request.** One pull request tracks the release:
   the release branch's pull request into `main`, or an empty pull request beside a fix made on `main`.
   The first line of its body is the marker `<!-- release-checklist: <package> X.Y.Z -->`, before any heading or preamble;
   a byte order mark and whitespace around it do not matter.
@@ -167,6 +170,21 @@ Each step writes what it read, checked and did to the run's summary, with how to
   a pull request by anyone but an owner, member or collaborator is ignored with a warning, so a stray marker blocks nothing,
   while an owner's, member's or collaborator's fails a real run with GitHub's error and is accepted with a warning on a dry run.
   Two or more pull requests that count fail a real run with "No single checklist pull request".
+
+  An open pull request takes precedence.
+  Without one that counts, a pull request merged into the default branch counts by the same rules,
+  so a release pull request may be merged before the submission.
+  One closed without merging never counts, nor does one merged into another branch.
+  The author's access is read as it is at the run, not as it was at the merge.
+  GitHub's search finds the merged ones without listing every closed pull request,
+  and may take a few minutes to find one that was just merged or edited.
+  After a rejection:
+  - A fix for the same version whose pull request is merged as well carries no marker, since two merged ones with it fail a real run:
+    the first one keeps the marker and the attempts.
+    While a pull request with the marker is open, only its own comments count,
+    so attempts recorded on a merged one are neither refused nor numbered.
+  - A raised version needs a pull request whose marker names that version:
+    a new one, or the merged one with its marker edited.
 - **The dates**, set by the date commit before the checks, as described above: `Date:` in `DESCRIPTION` is required.
 - **The permissions** the calling job grants: `actions: read` to find and download the artifact,
   `contents: write` to draft the release, and `pull-requests: write` to report.
@@ -423,7 +441,7 @@ What a run does:
   - **publish**: it publishes the draft, which is what says that the version is on CRAN,
     as the latest release when the index lists this version, and below the latest when it lists a later one.
   - **finish**: it finds the checklist pull request as the submission does.
-    One that changes no file is the fast path's empty checklist pull request; any other is the release pull request.
+    One that is open and changes no file is the fast path's empty checklist pull request; any other is the release pull request.
     - On the default path it checks that the release branch, the pull request's head, reaches the released commit,
       merges the default branch into the release branch unless the branch carries the bump already, commits the development bump on it,
       and merges the release pull request with a merge commit, at the commit it just wrote.
@@ -435,6 +453,8 @@ What a run does:
       a merge or a push that the default branch's protection refuses;
       and a release pull request from another repository or into another branch.
       On the fast path the empty checklist pull request then stays open until the bump lands.
+    - For a checklist pull request that was merged before, it merges nothing and commits no bump:
+      the comment hands over the development bump of the default branch, and the run stays green with a warning.
 - For a published release whose checklist pull request is open, it requires the index to list the version or a later one,
   and warns and writes nothing otherwise, as for a release published by hand too early.
   It then takes the **check** step again, checks that the tag is on the release's target, and takes the **finish** step.
@@ -445,8 +465,10 @@ What a run does:
 A merge or a push made with the workflow's own token starts no workflows on the default branch, so none runs there until its next push.
 A run is idempotent: a tag on the target, a published release, a branch that carries the bump
 and a branch that holds the default branch already count as done.
-A run that stops after publishing, even one killed before its comment, leaves the checklist pull request open,
+A run that stops after publishing, even one killed before its comment, leaves an open checklist pull request open,
 so the next run lists the published release and finishes it.
+Only an open one marks a release as unfinished:
+where it was merged before, a run killed between publishing and its comment leaves the bump without a reminder.
 The bump checks that the branch it writes to carries the released version, or its bump, and hands over otherwise.
 A dry run holds the same token, because only a token that can write sees draft releases, and writes nothing:
 its summary shows what a real run would tag, publish, commit, merge and close, and the comment it would write.

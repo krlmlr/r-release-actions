@@ -1,7 +1,7 @@
 # Adapted from krlmlr/duckplyr's .github/actions/release-report/action.yml at f98ad13 (MIT).
 name: "Release report"
 description: >
-  Finds the release's checklist pull request by its marker (mode `find`),
+  Finds the release's checklist pull request, open or merged into the default branch, by its marker (mode `find`),
   refuses a version an earlier attempt submitted (mode `submitted`),
   keeps the workflow's one comment there, updated in place (mode `status`),
   or records a submission attempt in a new comment (mode `attempt`),
