@@ -18,7 +18,9 @@
 #      the default branch or the open pull requests that cannot be read fail before any write.
 #   8. A published release whose checklist pull request is open is finished by the next run, after a kill
 #      between publishing and commenting or after a partial finish, and one whose pull request is closed is left alone.
-#   9. A four-component release such as 1.4.2.1 is tagged `v1.4.2.1` and bumped to 1.4.2.1.9000.
+#   9. For a release pull request merged before the acceptance, it tags and publishes, and hands over the bump,
+#      with the merge of the released commit where the default branch does not reach it.
+#  10. A four-component release such as 1.4.2.1 is tagged `v1.4.2.1` and bumped to 1.4.2.1.9000.
 #
 # Usage:
 #   actions/release-status/release-status-test.sh
@@ -80,6 +82,29 @@ draft() { # <id> <tag>
 }
 # The order of the writes, one method and path per line.
 order() { grep -E '^(POST|PATCH|PUT|DELETE) ' "$SCRATCH/writes" | cut -d' ' -f1-2 | paste -s -d '|' -; }
+
+# Runs the handed-over commands, pasted as one block, with a `git` that logs each call and fails at <failing command>.
+run_block() { # <failing command> <writes>
+  mkdir -p "$SCRATCH/conflict"
+  # shellcheck disable=SC2016  # sed addresses, not expansions
+  sed -n '/^```sh$/,/^```$/p' <<<"$2" | sed '1d;$d' >"$SCRATCH/block.sh"
+  # shellcheck disable=SC2016  # expanded by the stub
+  printf '#!/bin/sh\necho "git $*" >>"%s"\n[ "$1" != %s ]\n' "$SCRATCH/git.log" "$1" >"$SCRATCH/conflict/git"
+  printf '#!/bin/sh\n' >"$SCRATCH/conflict/curl"
+  chmod +x "$SCRATCH/conflict/git" "$SCRATCH/conflict/curl"
+  : >"$SCRATCH/git.log"
+  PATH="$SCRATCH/conflict:$PATH" bash "$SCRATCH/block.sh" >/dev/null 2>&1 || true
+}
+# They stop where `git merge` fails: nothing is committed or pushed.
+stops_at_conflict() { # <name> <writes>
+  run_block merge "$2"
+  has "$1 stops the commands at the merge" "$(tail -n 1 "$SCRATCH/git.log")" "git merge --no-edit"
+}
+# Where the bump is there already, `git diff --quiet` finds no change and `git commit` would fail: they go on to the push.
+passes_a_bump() { # <name> <writes> <branch>
+  run_block commit "$2"
+  is "$1 does not stop the commands before the push" "$(tail -n 1 "$SCRATCH/git.log")" "git push origin $3"
+}
 
 NEWS_REL=$'# fakepkg 1.0.1 (2026-11-02)\n\n- Fix.\n\n# fakepkg 1.0.0\n\n- First.\n'
 answer "$R/releases?per_page=100" "[{\"id\": 3, \"tag_name\": \"v1.0.0\", \"draft\": false, \"body\": \"<!-- cran-submission: fakepkg 1.0.0 -->\"}]"
@@ -188,8 +213,12 @@ is "it tags, publishes and comments, and merges nothing" "$(order)" \
   "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/merges|POST $R/issues/12/comments"
 w=$(cat "$SCRATCH/writes")
 has "the comment names the conflict" "$w" "conflicts, as a hotfix's merge does"
-has "and hands over the commands" "$w" "git merge origin/main"
+has "and hands over the commands" "$w" "git merge --no-edit origin/main"
 has "including the bump" "$w" "bash -s -- . owner/fakepkg main"
+stops_at_conflict "the conflict" "$w"
+: >"$SCRATCH/gh.log"
+passes_a_bump "a bump on the release branch already" "$w" release-1.0.1
+has "nor before the merge of the pull request" "$(cat "$SCRATCH/gh.log")" "gh pr merge 12 --merge"
 answer_fail "POST $R/merges" ""
 
 section "a release pull request that cannot be merged"
@@ -218,6 +247,71 @@ hasnt "the checklist pull request stays open" "$(order)" "PATCH $R/pulls/12"
 has "the bump is handed over as a pull request" "$(cat "$SCRATCH/writes")" "git switch -c dev-bump-1.0.1 origin/main"
 answer_fail "PATCH $R/git/refs/heads/main" ""
 answer "$R/pulls/12" '{"changed_files": 3, "head": {"ref": "release-1.0.1", "repo": {"full_name": "owner/fakepkg"}}, "base": {"ref": "main"}}'
+
+section "a release pull request merged before the acceptance"
+search='search/issues?q=repo:owner/fakepkg+is:pr+is:merged+in:body+%22release-checklist:+fakepkg+1.0.1%22&per_page=100'
+open_pulls=$(cat "$API/$(printf '%s' "$R/pulls?state=open&per_page=100" | tr '/?=&:,' '______').json")
+merged_pull="{\"number\": 12, \"author_association\": \"OWNER\", \"user\": {\"login\": \"maint\", \"type\": \"User\"}, \"body\": \"$MARK\", \"merged_at\": \"2026-01-02T03:04:05Z\", \"changed_files\": 3, \"head\": {\"ref\": \"release-1.0.1\", \"repo\": {\"full_name\": \"owner/fakepkg\"}}, \"base\": {\"ref\": \"main\", \"repo\": {\"default_branch\": \"main\"}}}"
+release_pull=$(cat "$API/$(printf '%s' "$R/pulls/12" | tr '/' '_').json")
+answer "$R/pulls?state=open&per_page=100" '[]'
+answer "$search" '{"total_count": 1, "incomplete_results": false, "items": [{"number": 12}]}'
+answer "$R/pulls/12" "$merged_pull"
+out=$(run)
+has "the run stays green" "$out" "exit 0"
+is "it tags, publishes and comments on it, and merges and bumps nothing" "$(order)" \
+  "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/issues/12/comments"
+w=$(cat "$SCRATCH/writes")
+has "the comment says so" "$w" "#12 was merged before this run, and \`main\` reaches the released commit, so the workflow merges nothing and commits no bump"
+has "and hands over the bump" "$w" "git switch -c dev-bump-1.0.1 origin/main"
+hasnt "without a merge, as the default branch reaches the released commit" "$w" "git merge"
+# As when a later fix was submitted from another branch, and as after a squash merge.
+answer "$R/compare/$SHA...main" '{"status": "diverged"}'
+out=$(run)
+has "with a default branch that does not reach the released commit, the run stays green" "$out" "exit 0"
+is "and merges and bumps nothing either" "$(order)" \
+  "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/issues/12/comments"
+w=$(cat "$SCRATCH/writes")
+hasnt "a single one names no others" "$w" "Other merged pull requests"
+has "the comment says that the commit is missing" "$w" "the comparison does not show that \`main\` reaches the released commit"
+has "and that a squash merge looks the same" "$w" "or after a squash or rebase merge"
+has "where only the bump may be left" "$w" "leave out the line \`git merge\`, and land only the bump"
+has "and hands over its merge" "$w" "git merge --no-edit $SHA"
+has "before the bump" "${w#*"git merge --no-edit $SHA"}" "git commit -am 'Bump version to 1.0.1.9000'"
+stops_at_conflict "a conflict" "$w"
+passes_a_bump "a bump on the default branch already" "$w" dev-bump-1.0.1
+# Several merged ones, as when each resubmission had its own: the comment goes to the one merged last.
+answer "$R/pulls/14" "$(jq '.number = 14 | .merged_at = "2026-01-04T03:04:05Z"' <<<"$merged_pull")"
+answer "$R/pulls/13" "$(jq '.number = 13 | .merged_at = "2026-01-03T03:04:05Z"' <<<"$merged_pull")"
+answer "$R/issues/14/comments?per_page=100" '[]'
+answer "$search" '{"total_count": 3, "incomplete_results": false, "items": [{"number": 12}, {"number": 14}, {"number": 13}]}'
+for status in diverged ahead; do
+  answer "$R/compare/$SHA...main" "{\"status\": \"$status\"}"
+  out=$(run)
+  has "several merged ones, default branch $status: the run stays green" "$out" "exit 0"
+  is "it tags, publishes and comments on the one merged last" "$(order)" \
+    "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7|POST $R/issues/14/comments"
+  w=$(cat "$SCRATCH/writes")
+  has "naming the others" "$w" "Other merged pull requests carry the checklist marker of fakepkg 1.0.1 as well: #13 #12."
+  if [ "$status" = diverged ]; then
+    has "and handing over the merge" "$w" "git merge --no-edit $SHA"
+  else
+    has "and handing over the bump alone" "$w" "\`main\` reaches the released commit"
+  fi
+done
+answer_fail "$search" "gh: API rate limit exceeded (HTTP 403)"
+out=$(run)
+has "a search that fails stops the draft" "$out" "::error title=The checklist pull request cannot be found::"
+is "before anything is written, so that the next run finishes it" "$(cat "$SCRATCH/writes")" ""
+has "with the cause as text" "$out" \
+  "::error title=The checklist pull request cannot be found::The merged pull requests cannot be read: Searching the merged pull requests of owner/fakepkg failed: gh: API rate limit exceeded (HTTP 403). Nothing was written."
+has "and the way out" "$out" "an open one is found without the search"
+answer_fail "$search" ""
+answer "$search" '{"total_count": 0, "incomplete_results": false, "items": []}'
+out=$(run)
+has "without a checklist pull request at all, it warns" "$out" "::warning title=No checklist pull request::"
+is "after tagging and publishing" "$(order)" "POST $R/git/tags|POST $R/git/refs|PATCH $R/releases/7"
+answer "$R/pulls?state=open&per_page=100" "$open_pulls"
+answer "$R/pulls/12" "$release_pull"
 
 section "tags"
 answer "$R/git/matching-refs/tags/v1.0.1" '[{"ref": "refs/tags/v1.0.1"}]'
@@ -387,6 +481,17 @@ answer "$R/pulls?state=open&per_page=100" '[]'
 out=$(run)
 has "is done" "$out" "nothing to do"
 is "it writes nothing" "$(cat "$SCRATCH/writes")" ""
+
+section "a published release whose checklist pull request is merged, and a stray open one"
+answer "$R/pulls?state=open&per_page=100" "[{\"number\": 13, \"author_association\": \"NONE\", \"user\": {\"login\": \"outsider\", \"type\": \"User\"}, \"head\": {\"repo\": null}, \"body\": \"$MARK\"}]"
+answer "$R/pulls/12" "$merged_pull"
+answer "$search" '{"total_count": 1, "incomplete_results": false, "items": [{"number": 12}]}'
+: >"$SCRATCH/gh.log"
+out=$(run)
+has "the stray one does not reopen the release" "$out" "none counts as its checklist pull request; nothing to finish"
+is "and nothing is written on the merged one" "$(cat "$SCRATCH/writes")" ""
+hasnt "which is not looked for" "$(cat "$SCRATCH/gh.log")" "search/issues"
+answer "$R/pulls/12" "$release_pull"
 
 section "a handed-over release does not block the next one"
 answer "$R/commits/refs/tags/v1.0.1" "{\"sha\": \"$SHA\"}"

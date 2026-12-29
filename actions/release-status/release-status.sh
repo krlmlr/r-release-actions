@@ -32,6 +32,10 @@
 #                   and closes the empty checklist pull request.
 #                   A write it cannot make, such as a merge that conflicts, as a hotfix's does, or a protected branch,
 #                   is handed over: the comment says what is left, with the commands, and the run stays green.
+#                   One that was merged before, as for a package released from a fork: nothing is merged,
+#                   and the development bump of the default branch is handed over,
+#                   with the merge of the released commit where the default branch does not reach it.
+#                   Of several merged ones, it takes the most recently merged, and names the others.
 #                   Without a checklist pull request, the run warns and leaves step 4 to the maintainer.
 #     A published release with an open checklist pull request whose version P3M lists takes step 1,
 #     then step 4, once its tag is found on its target; one that P3M does not list yet warns, and nothing is written.
@@ -252,19 +256,24 @@ news_section() { # <NEWS.md> <package> <version>
     END { if (!found) exit 1 }' "$1" | sed '/./,$!d' | awk 'NF { for (; blank > 0; blank--) print ""; print; next } { blank++ }'
 }
 
-# Prints the checklist pull request of a release, as the submission finds it, or nothing when there is not exactly one.
-# Fails when the pull requests cannot be read.
-checklist_pr() { # <package> <version>
+# Prints the checklist pull request of a release, as the submission finds it, or nothing when there is none, or several open ones.
+# Of several merged ones, which stop a submission, it prints the most recently merged, and writes the others to $work/also:
+# nothing is uploaded any more, and what is left has to be handed over somewhere.
+# <merged> `false` takes an open one only. Fails when the pull requests cannot be read, the search for merged ones included:
+# taken as none, it would let a draft be published, and no later run would hand over what is left.
+checklist_pr() { # <package> <version> [<merged>]
   local out log rc=0
   out=$(mktemp "$work/find.XXXXXX")
   log=$(mktemp "$work/find.XXXXXX")
-  REQUIRE=false GITHUB_OUTPUT=$out GITHUB_STEP_SUMMARY='' "$here/../release-report/release-report.sh" find "$1" "$2" \
+  rm -f "$work/find.failure"
+  REQUIRE=false MERGED=${3:-latest} FAILURE_FILE=$work/find.failure GITHUB_OUTPUT=$out GITHUB_STEP_SUMMARY='' "$here/../release-report/release-report.sh" find "$1" "$2" \
     >"$log" 2>&1 || rc=$?
   cat "$log" >&2
   if [ "$rc" -ne 0 ]; then
-    grep -E '^(::error|ERROR)' "$log" >"$work/gh.err" || cp "$log" "$work/gh.err"
+    cp "$work/find.failure" "$work/gh.err" 2>/dev/null || cp "$log" "$work/gh.err"
     return 1
   fi
+  sed -n 's/^also=//p' "$out" >"$work/also"
   sed -n 's/^pr=//p' "$out" | tail -n 1
 }
 
@@ -380,8 +389,8 @@ stop() { # <pr> <title> <message> [<excerpt>] -- <advice>... ; the comment line 
 # --- step 4: finish ---------------------------------------------------------
 
 finish() { # <package> <version> <target> <pr>
-  local pkg=$1 version=$2 target=$3 pr=$4 info changed head hrepo hbase merged
-  local qdef qhead qrepo qbranch
+  local pkg=$1 version=$2 target=$3 pr=$4 info changed head hrepo hbase before merged
+  local qdef qhead qrepo qbranch bump bump_commands
   qdef=$(printf '%q' "$default_branch")
   qrepo=$(printf '%q' "$repo")
   if [ -z "$pr" ]; then
@@ -394,13 +403,54 @@ finish() { # <package> <version> <target> <pr>
     return 0
   fi
   if ! info=$("$gh" api "repos/$repo/pulls/$pr" \
-    --jq '[.changed_files, .head.ref, (.head.repo.full_name // "-"), .base.ref] | @tsv' 2>"$work/gh.err"); then
+    --jq '[.changed_files, .head.ref, (.head.repo.full_name // "-"), .base.ref, (.merged_at != null)] | @tsv' 2>"$work/gh.err"); then
     failure "$title" "The checklist pull request cannot be read" "Reading #$pr failed: $(first_err)." "$work/gh.err" -- \
-      "Dispatch the workflow again: the release is tagged and published, and the next run finishes it while #$pr is open."
+      "Dispatch the workflow again: the release is tagged and published, and the next run finishes it while #$pr is open." \
+      "If #$pr is merged already, no later run takes it up: check that \`$default_branch\` holds the released commit $target, merge it there if not, and land the development bump."
     return 1
   fi
-  IFS=$'\t' read -r changed head hrepo hbase <<<"$info"
+  IFS=$'\t' read -r changed head hrepo hbase before <<<"$info"
   qhead=$(printf '%q' "$head")
+  qbranch=$(printf '%q' "dev-bump-$version")
+  # A branch that carries the bump already has nothing to commit.
+  bump="curl -fsSL $bump_url | bash -s -- . $qrepo $qdef
+git diff --quiet HEAD || git commit -am 'Bump version to $version.9000'
+git push origin $qbranch"
+  bump_commands="git fetch origin
+git switch -c $qbranch origin/$qdef
+$bump"
+  # The commands run in their own shell, which stops at a merge that conflicts, before anything is committed or pushed.
+  local conflicts="# Where the merge conflicts, this stops. Resolve the conflicts, taking $default_branch's side
+# except for the release's fixes and its NEWS.md section, git add the resolved files, and git commit --no-edit;
+# then run the lines below the merge by hand."
+
+  if [ "$before" = true ]; then
+    # Merged before CRAN accepted the release: the default branch may have moved on, so its bump is the maintainer's.
+    val "path" "#$pr is merged already"
+    # A fix submitted after the merge, from another branch, may not be on the default branch;
+    # a squash or rebase merge brings the content there without the commit, and looks the same.
+    if ! reaches "$default_branch" "$target"; then
+      endgroup
+      handover "#$pr was merged before this run, but the comparison does not show that \`$default_branch\` reaches the released commit $(commit_link "$target"), as when a later fix was submitted from another branch, or after a squash or rebase merge. The workflow merges nothing and commits no bump: bring the released commit onto \`$default_branch\` first, through a pull request merged with a merge commit, then the development bump. After a squash or rebase merge, look first whether its content is there already, with \`git fetch origin $default_branch $target\` and \`git diff origin/$default_branch $target\`: if it is, leave out the line \`git merge\`, and land only the bump." \
+        "bash -euo pipefail <<'EOF'
+git fetch origin
+git fetch origin $target
+# The commits the default branch lacks.
+git --no-pager log --oneline origin/$qdef..$target
+git switch -c $qbranch origin/$qdef
+$conflicts
+git merge --no-edit $target
+$bump
+EOF"
+      report "$pr" "⚠️"
+      return 0
+    fi
+    endgroup
+    handover "#$pr was merged before this run, and \`$default_branch\` reaches the released commit, so the workflow merges nothing and commits no bump: unless \`$default_branch\` carries a development version already, land the development bump there through a pull request." \
+      "$bump_commands"
+    report "$pr" "⚠️"
+    return 0
+  fi
 
   if [ "$changed" = 0 ]; then
     # The fast path: the release was made from the default branch.
@@ -411,15 +461,10 @@ finish() { # <package> <version> <target> <pr>
       report "$pr" "⚠️"
       return 0
     fi
-    qbranch=$(printf '%q' "dev-bump-$version")
     if ! commit_bump "$default_branch" "$pkg" "$version"; then
       endgroup
       handover "the development bump could not be committed to \`$default_branch\` ($(first_err)), as where the branch is protected. Land it through a pull request, then close #$pr, which stays open until then." \
-        "git fetch origin
-git switch -c $qbranch origin/$qdef
-curl -fsSL $bump_url | bash -s -- . $qrepo $qdef
-git commit -am 'Bump version to $version.9000'
-git push origin $qbranch"
+        "$bump_commands"
       report "$pr" "⚠️"
       return 0
     fi
@@ -447,16 +492,16 @@ git push origin $qbranch"
 
   # The default path: the checklist pull request is the release pull request.
   val "path" "default: #$pr from $hrepo:$head into $hbase"
-  local hint="git fetch origin
+  local hint="bash -euo pipefail <<'EOF'
+git fetch origin
 git switch $qhead
-git merge origin/$qdef
-# Resolve the conflicts, taking $default_branch's side except for the release's fixes and its NEWS.md section,
-# then \`git add\` the resolved files and:
-git commit --no-edit
+$conflicts
+git merge --no-edit origin/$qdef
 curl -fsSL $bump_url | bash -s -- . $qrepo $qdef
-git commit -am 'Bump version to $version.9000'
+git diff --quiet HEAD || git commit -am 'Bump version to $version.9000'
 git push origin $qhead
-gh pr merge $pr --merge"
+gh pr merge $pr --merge
+EOF"
   if [ "$hrepo" != "$repo" ] || [ "$hbase" != "$default_branch" ]; then
     endgroup
     handover "#$pr merges \`$hrepo:$head\` into \`$hbase\`, not a branch of $repo into \`$default_branch\`, so its merge is not the workflow's to make: merge \`$default_branch\` into the release branch, commit the development bump there, and merge #$pr with a merge commit." ""
@@ -620,8 +665,9 @@ resume() { # <tag> <package> <version> <target> <url>
   fi
   [ "$rc" -eq 0 ] || return 0
   summary "### $title" "" "- Release: [$title]($url), published, with its checklist pull request still open." "- P3M lists $pkg $served." ""
-  if ! pr=$(checklist_pr "$pkg" "$version"); then
-    failure "$title" "The checklist pull request cannot be found" "Reading the open pull requests failed: $(first_err)." "$work/gh.err" -- \
+  # Only an open one marks the release as unfinished; one merged before was finished, or handed over, by an earlier run.
+  if ! pr=$(checklist_pr "$pkg" "$version" false); then
+    failure "$title" "The checklist pull request cannot be found" "$(first_err)" -- \
       "Dispatch the workflow again; the next scheduled run tries again in any case."
     return 1
   fi
@@ -665,11 +711,15 @@ process() { # <tag> <package> <version> <target> <url> <id>
   summary "### $title" "" "- Draft release: [$title]($url), tag name \`$tag\`" "- P3M lists $pkg $served." ""
 
   if ! pr=$(checklist_pr "$pkg" "$version"); then
-    failure "$title" "The checklist pull request cannot be found" "Reading the open pull requests failed: $(first_err); nothing was written." "$work/gh.err" -- \
-      "Dispatch the workflow again; the next scheduled run tries again in any case."
+    failure "$title" "The checklist pull request cannot be found" "$(first_err) Nothing was written." -- \
+      "Dispatch the workflow again; the next scheduled run tries again in any case." \
+      "If the search for merged ones keeps failing, open a pull request into \`$default_branch\` whose body starts with \`<!-- release-checklist: $title -->\`, an empty one if nothing is left to merge: an open one is found without the search." \
+      "Or write the tag and publish the draft by hand, and land the development bump."
     return 1
   fi
   val "checklist pull request" "${pr:-(none)}"
+  [ ! -s "$work/also" ] ||
+    did "Other merged pull requests carry the checklist marker of $title as well: $(cat "$work/also"). #$pr was merged last, so this comment is there."
 
   # 1. check
   if grep -qxF "$tag" "$work/duplicates"; then

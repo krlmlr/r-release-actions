@@ -7,6 +7,7 @@
 # it checks the draft's target,
 # writes the tag `vX.Y.Z`, publishes the draft, and merges the release pull request after the development bump,
 # or, on the fast path, commits the bump to the default branch and closes the empty checklist pull request.
+# Where the release pull request was merged before, it merges nothing and hands over the bump, and the merge of a released commit the default branch lacks.
 # What it cannot write it hands over in its comment on the checklist pull request, and the run stays green.
 # A version not listed yet is a line in the summary, and the run stays green.
 # It checks out nothing and runs none of the package's code, so the write token meets no code of the package.
