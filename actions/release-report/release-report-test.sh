@@ -419,7 +419,7 @@ has "but is named in a warning" "$out" \
   "::warning title=Attempts on a merged pull request::fakepkg 1.0.1 has attempts recorded on a merged pull request (#7: https://github.example/comment/52), which #9 does not count"
 out=$(RESUBMIT=true run submitted 7 fakepkg 1.0.1)
 hasnt "the checklist pull request itself, merged, is not named again" "$out" "Attempts on a merged pull request"
-found owner/fakepkg 7 99
+found owner/fakepkg 99 7
 out=$(run submitted 9 fakepkg 1.0.1)
 has "where a merged one cannot be read, it warns" "$out" \
   "::warning title=Attempts on merged pull requests unknown::Looking for attempts of fakepkg 1.0.1 on merged pull requests failed: gh: Not Found (HTTP 404)."

@@ -83,18 +83,27 @@ draft() { # <id> <tag>
 # The order of the writes, one method and path per line.
 order() { grep -E '^(POST|PATCH|PUT|DELETE) ' "$SCRATCH/writes" | cut -d' ' -f1-2 | paste -s -d '|' -; }
 
-# The handed-over commands, pasted as one block, stop where `git merge` fails: nothing is committed or pushed.
-stops_at_conflict() { # <name> <writes>
+# Runs the handed-over commands, pasted as one block, with a `git` that logs each call and fails at <failing command>.
+run_block() { # <failing command> <writes>
   mkdir -p "$SCRATCH/conflict"
   # shellcheck disable=SC2016  # sed addresses, not expansions
   sed -n '/^```sh$/,/^```$/p' <<<"$2" | sed '1d;$d' >"$SCRATCH/block.sh"
   # shellcheck disable=SC2016  # expanded by the stub
-  printf '#!/bin/sh\necho "git $*" >>"%s"\n[ "$1" != merge ]\n' "$SCRATCH/git.log" >"$SCRATCH/conflict/git"
+  printf '#!/bin/sh\necho "git $*" >>"%s"\n[ "$1" != %s ]\n' "$SCRATCH/git.log" "$1" >"$SCRATCH/conflict/git"
   printf '#!/bin/sh\n' >"$SCRATCH/conflict/curl"
   chmod +x "$SCRATCH/conflict/git" "$SCRATCH/conflict/curl"
   : >"$SCRATCH/git.log"
   PATH="$SCRATCH/conflict:$PATH" bash "$SCRATCH/block.sh" >/dev/null 2>&1 || true
+}
+# They stop where `git merge` fails: nothing is committed or pushed.
+stops_at_conflict() { # <name> <writes>
+  run_block merge "$2"
   has "$1 stops the commands at the merge" "$(tail -n 1 "$SCRATCH/git.log")" "git merge --no-edit"
+}
+# Where the bump is there already, `git diff --quiet` finds no change and `git commit` would fail: they go on to the push.
+passes_a_bump() { # <name> <writes> <branch>
+  run_block commit "$2"
+  is "$1 does not stop the commands before the push" "$(tail -n 1 "$SCRATCH/git.log")" "git push origin $3"
 }
 
 NEWS_REL=$'# fakepkg 1.0.1 (2026-11-02)\n\n- Fix.\n\n# fakepkg 1.0.0\n\n- First.\n'
@@ -207,6 +216,9 @@ has "the comment names the conflict" "$w" "conflicts, as a hotfix's merge does"
 has "and hands over the commands" "$w" "git merge --no-edit origin/main"
 has "including the bump" "$w" "bash -s -- . owner/fakepkg main"
 stops_at_conflict "the conflict" "$w"
+: >"$SCRATCH/gh.log"
+passes_a_bump "a bump on the release branch already" "$w" release-1.0.1
+has "nor before the merge of the pull request" "$(cat "$SCRATCH/gh.log")" "gh pr merge 12 --merge"
 answer_fail "POST $R/merges" ""
 
 section "a release pull request that cannot be merged"
@@ -266,6 +278,7 @@ has "where only the bump may be left" "$w" "leave out the line \`git merge\`, an
 has "and hands over its merge" "$w" "git merge --no-edit $SHA"
 has "before the bump" "${w#*"git merge --no-edit $SHA"}" "git commit -am 'Bump version to 1.0.1.9000'"
 stops_at_conflict "a conflict" "$w"
+passes_a_bump "a bump on the default branch already" "$w" dev-bump-1.0.1
 # Several merged ones, as when each resubmission had its own: the comment goes to the one merged last.
 answer "$R/pulls/14" "$(jq '.number = 14 | .merged_at = "2026-01-04T03:04:05Z"' <<<"$merged_pull")"
 answer "$R/pulls/13" "$(jq '.number = 13 | .merged_at = "2026-01-03T03:04:05Z"' <<<"$merged_pull")"

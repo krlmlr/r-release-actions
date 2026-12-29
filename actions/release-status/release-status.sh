@@ -498,7 +498,7 @@ git switch $qhead
 $conflicts
 git merge --no-edit origin/$qdef
 curl -fsSL $bump_url | bash -s -- . $qrepo $qdef
-git commit -am 'Bump version to $version.9000'
+git diff --quiet HEAD || git commit -am 'Bump version to $version.9000'
 git push origin $qhead
 gh pr merge $pr --merge
 EOF"
